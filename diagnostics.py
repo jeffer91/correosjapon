@@ -19,8 +19,14 @@ def setup(folder):
 
 def report(operation, exc):
     # Do not store exception messages: browser errors may contain private URLs.
-    tb=exc.__traceback__
-    while tb and tb.tb_next: tb=tb.tb_next
+    # Se registra la última línea propia, no la interna de Playwright.
+    tb=exc.__traceback__;own=None
+    here=Path(__file__).resolve().parent
+    while tb:
+        if Path(tb.tb_frame.f_code.co_filename).resolve().parent==here: own=tb
+        if tb.tb_next is None: break
+        tb=tb.tb_next
+    tb=own or tb
     location=f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}" if tb else "-"
     logger.error("%s | %s | %s",operation,type(exc).__name__,location)
 
