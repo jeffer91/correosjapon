@@ -5,7 +5,9 @@ que Outlook Web ya descarga para mostrar cada conversación en la sesión del us
 import json, re, time, unicodedata
 from collections import deque
 from urllib.parse import unquote, urlsplit
+import tkinter as tk
 from tkinter import ttk, messagebox
+import diagnostics
 from diagnostics import report, logger
 
 CUERPO=("Estimado/a {name}:",
@@ -138,6 +140,7 @@ def assess(items,subject,since,row_tail):
         out[mail]=(mail,name or display,state,ref)
     return own,list(out.values())
 
+SEND=r"^\s*(Enviar|Send)\b(?!.*(opciones|options|más tarde|later|coment|feedback|todos modos|anyway))"
 EDITOR='[contenteditable="true"][aria-label*="Cuerpo" i],[contenteditable="true"][aria-label*="Message body" i],[contenteditable="true"][id^="editorParent"],[id^="editorParent"] [contenteditable="true"]'
 # "to": contenido del campo Para. "area": resto de la zona de redacción si ese campo no se reconoce.
 RECIPIENT="""(sel) => {const read=e=>[e.innerText||'',e.value||'',...[...e.querySelectorAll('[aria-label],[title]')].map(x=>(x.getAttribute('aria-label')||'')+' '+(x.getAttribute('title')||''))].join(' ');
@@ -145,6 +148,12 @@ RECIPIENT="""(sel) => {const read=e=>[e.innerText||'',e.value||'',...[...e.query
  const to=[...document.querySelectorAll('[contenteditable=true],input,[role=textbox],[role=combobox]')].filter(e=>vis(e)&&/^(para|to)\\b/i.test(e.getAttribute('aria-label')||'')).map(read).join(' ').trim();
  let area='';for(let p=ed&&ed.parentElement;p;p=p.parentElement){if([...p.querySelectorAll('button,[role=button],[role=menuitem]')].some(b=>vis(b)&&/^\\s*(enviar|send)\\b/i.test(b.getAttribute('aria-label')||b.innerText||''))){area=read(p).split(ed.innerText).join(' ');break}}
  return {to,area}}"""
+# Estado de las imágenes de la redacción (firma): cargadas, y sus direcciones para ver si aún cambian.
+IMAGES="""(sel) => {const ed=[...document.querySelectorAll(sel)].find(e=>e.offsetParent!==null);if(!ed)return {ready:false,key:''};
+ const im=[...ed.querySelectorAll('img')];let area=ed;for(let p=ed.parentElement;p;p=p.parentElement){if([...p.querySelectorAll('button,[role=button]')].some(b=>/^\\s*(enviar|send)\\b/i.test(b.getAttribute('aria-label')||b.innerText||''))){area=p;break}}
+ const busy=[...area.querySelectorAll('[role=progressbar],[aria-busy=true]')].some(e=>e.offsetParent!==null);
+ return {ready:!busy&&im.every(i=>i.complete&&i.naturalWidth>0),key:im.length+'|'+im.map(i=>i.src.length+i.src.slice(-40)).join('|')}}"""
+NOTICE="""() => [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].filter(e=>(e.offsetParent!==null||getComputedStyle(e).position==='fixed')&&e.innerText.trim()&&!e.querySelector('[contenteditable=true]')).map(e=>e.innerText.trim())"""
 PANE="""() => {let out='';const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
  while(w.nextNode()){const p=w.currentNode.parentElement;if(p&&!p.closest('[role=option],[role=row],[role=listitem],[role=listbox],script,style')&&p.offsetParent!==null)out+=w.currentNode.data+' '}return out}"""
 ROWS="""() => [...document.querySelectorAll('[role=option],[role=row],[role=listitem]')].filter(e=>e.offsetParent!==null)
@@ -153,10 +162,21 @@ SCROLL="""() => {const s=new Map();for(const r of document.querySelectorAll('[ro
  for(let p=r.parentElement;p;p=p.parentElement){if(p.scrollHeight>p.clientHeight+20&&/auto|scroll/.test(getComputedStyle(p).overflowY)){s.set(p,(s.get(p)||0)+1);break}}}
  if(!s.size)return true;const p=[...s].sort((a,b)=>b[1]-a[1])[0][0];const end=p.scrollTop+p.clientHeight>=p.scrollHeight-5;p.scrollTop+=Math.max(100,p.clientHeight*0.7);return end}"""
 
+PASOS=(("mostrar el mensaje","Abrir el mensaje original"),("encontrar el botón Responder","Encontrar el botón Responder"),
+ ("abrir la respuesta","Abrir la respuesta"),("escribir el texto","Escribir la disculpa"),("comprobar el texto","Comprobar el texto"),
+ ("comprobar el destinatario","Comprobar el destinatario"),("cargar la imagen de la firma","Esperar la imagen de la firma"),
+ ("cerrar el aviso de Outlook","Pulsar Enviar"),("confirmar el envío","Recibir la confirmación de Outlook"))
+AYUDA={"mostrar el mensaje":"Outlook no mostró el mensaje. Revise la conexión y que no haya otra redacción abierta en Edge.",
+ "encontrar el botón Responder":"No apareció el botón Responder. Agrande la ventana de Edge.",
+ "abrir la respuesta":"Outlook no abrió la redacción a tiempo.","escribir el texto":"No se pudo escribir en la respuesta. No use la ventana de Edge durante el proceso.",
+ "comprobar el texto":"El texto escrito no quedó igual al previsto.","comprobar el destinatario":"El campo Para no mostró al estudiante esperado.",
+ "cargar la imagen de la firma":"La imagen de la firma no terminó de cargar.","cerrar el aviso de Outlook":"Outlook mostró un aviso y no dejó enviar.",
+ "confirmar el envío":"Se pulsó Enviar, pero Outlook no confirmó. Mire si Edge muestra algún mensaje."}
+
 class Rectificacion:
     def __init__(self,root,parent,db,campaign,subject,start,live_page,search_box,net,status,phase,busy,connect):
         self.__dict__.update(root=root,db=db,campaign=campaign,subject=subject,start=start,live_page=live_page,search_box=search_box,net=net,status=status,phase=phase,busy=busy,connect=connect)
-        self.job=self.timer=None
+        self.job=self.timer=self.window=None;self.stage="";self.notice=None;self.clicked=False
         db.execute("CREATE TABLE IF NOT EXISTS recipients(campaign TEXT,email TEXT COLLATE NOCASE,name TEXT,state TEXT,checked REAL,item TEXT,PRIMARY KEY(campaign,email))")
         db.execute("CREATE TABLE IF NOT EXISTS reads(campaign TEXT PRIMARY KEY,own TEXT,seen INTEGER,unread INTEGER,complete INTEGER,tested INTEGER DEFAULT 0,finished REAL)")
         db.commit()
@@ -185,7 +205,7 @@ class Rectificacion:
         except StopIteration: self._end();return
         except Exception as exc:
             report("Rectificación",exc);self._end()
-            self.phase.set("Proceso interrumpido · consulte Centro de errores");return
+            self.phase.set("Proceso interrumpido · consulte Centro de errores");self.problem("Se produjo un error inesperado o se cerró Edge ("+type(exc).__name__+").");return
         self.timer=self.root.after(wait,self._step)
     def _end(self): self.job=None;self.busy(False);self.refresh()
     def stop(self):
@@ -198,7 +218,7 @@ class Rectificacion:
     # --- datos
     def refresh(self):
         self.tree.delete(*self.tree.get_children())
-        q="SELECT r.email,r.name,COALESCE(a.state,r.state) FROM recipients r LEFT JOIN apologies a ON a.email=r.email WHERE r.campaign=? ORDER BY r.rowid"
+        q="SELECT r.email,r.name,COALESCE(a.state,r.state) FROM recipients r LEFT JOIN apologies a ON a.email=r.email WHERE r.campaign=? ORDER BY COALESCE(a.state,'')<>'Envío incierto',r.rowid"
         for n,row in enumerate(self.db.execute(q,(self.campaign.get(),))): self.tree.insert("","end",iid=str(n),values=row)
     def queue(self):
         return self.db.execute("SELECT email,name,item FROM recipients r WHERE campaign=? AND state=? AND checked>? AND NOT EXISTS(SELECT 1 FROM apologies a WHERE a.email=r.email) ORDER BY rowid",(self.campaign.get(),APTO,time.time()-VIGENCIA)).fetchall()
@@ -274,7 +294,7 @@ class Rectificacion:
         began=time.time()
         yield from self._drive(subject,result,original)
         if result["blocked"]:
-            self.phase.set("No se pudieron leer los destinatarios · envíe errores.log");self.status.set("La lista aparece, pero Outlook no entregó los datos esperados. No se envió nada.");return
+            self.phase.set("No se pudieron leer los destinatarios · envíe errores.log");self.status.set("La lista aparece, pero Outlook no entregó los datos esperados. No se envió nada.");self.problem("La lista de mensajes aparece, pero Outlook no entregó los destinatarios.",0);return
         # Disculpas ya enviadas por otra vía
         self.phase.set("Buscando disculpas ya enviadas…")
         box=self.search_box(self.page())
@@ -293,6 +313,7 @@ class Rectificacion:
         self.db.commit()
         self.phase.set("Lectura terminada · todavía no se ha enviado nada" if ok else "Lectura incompleta · envío bloqueado")
         self.status.set(f"{result['seen']} conversaciones; {result['unread']} sin leer. Cuenta: {', '.join(owners) or 'no identificada'}.")
+        if not ok: self.problem(f"La lectura no quedó completa: {result['unread']} de {result['seen']} conversaciones sin leer. Por seguridad no se envía.",0)
         people=self.queue() if ok else []
         if people:
             if self.approve(self.info(),people): yield from self._send(people)
@@ -330,15 +351,42 @@ class Rectificacion:
         answer=messagebox.askyesnocancel("Lectura vigente",f"Hay {n} estudiantes pendientes ya verificados.\n\nSí: enviarles la respuesta ahora.\nNo: volver a leer Outlook desde el principio.",parent=self.root)
         if answer: self.send()
         return answer is not False
+    def problem(self,reason,sent=None,person="",uncertain=False,steps=False):
+        """Ventana «Llegué hasta aquí y no pude seguir». No detiene la aplicación."""
+        lines=["LLEGUÉ HASTA AQUÍ Y NO PUDE SEGUIR",""]
+        if steps:
+            keys=[k for k,_ in PASOS];at=keys.index(self.stage) if self.stage in keys else 0
+            for n,(_,label) in enumerate(PASOS[:at+1]): lines.append(("✔  " if n<at else "✖  ")+label+("" if n<at else "   ← aquí me detuve"))
+            lines.append("")
+        lines+=["Qué pasó: "+reason]
+        if self.notice: lines.append("Aviso de Outlook: "+self.notice)
+        if sent is not None: lines+=["",f"Enviados y confirmados en esta ejecución: {sent}"]
+        if steps: lines.append("Este correo: "+("NO SE SABE si salió. Compruébelo en Elementos enviados." if uncertain else "NO se envió."))
+        lines+=["","Qué hacer: mire la ventana de Edge y pulse Iniciar proceso para continuar. No se repetirá a quien ya se le envió."]
+        shown="\n".join(lines[:2]+(["Estudiante: "+person,""] if person else [])+lines[2:])
+        logger.error("Diagnóstico | paso: %s | confirmados: %s",self.stage or "-",sent)
+        if self.window is not None and self.window.winfo_exists(): self.window.destroy()
+        win=self.window=tk.Toplevel(self.root);win.title("Diagnóstico");win.geometry("660x580");win.transient(self.root)
+        bar=ttk.Frame(win,padding=10);bar.pack(side="bottom",fill="x")
+        area=tk.Text(win,wrap="word",font=("Segoe UI",11),padx=16,pady=14,relief="flat");area.pack(fill="both",expand=True)
+        area.insert("1.0",shown);area.tag_add("title","1.0","1.end");area.tag_configure("title",font=("Segoe UI",13,"bold"));area.configure(state="disabled")
+        def copy():
+            # El texto copiado no incluye al estudiante.
+            try: tail="\n".join(diagnostics.logpath.read_text(encoding="utf-8").splitlines()[-30:])
+            except OSError: tail="(registro no disponible)"
+            self.root.clipboard_clear();self.root.clipboard_append("\n".join(lines)+"\n\nREGISTRO\n"+tail);button.configure(text="Copiado")
+        button=ttk.Button(bar,text="Copiar diagnóstico",command=copy);button.pack(side="left")
+        ttk.Button(bar,text="Cerrar",command=win.destroy).pack(side="right")
+        win.lift();win.attributes("-topmost",True);win.after(1500,lambda:win.winfo_exists() and win.attributes("-topmost",False));win.bell()
     def _open_list(self):
         """Deja Outlook en Elementos enviados con la búsqueda hecha. Devuelve True si hay resultados."""
         limit=time.monotonic()+300
         while True:
             page=self.live_page()
-            if page is None: self.phase.set("No se pudo abrir Outlook · no se envió nada");return False
+            if page is None: self.phase.set("No se pudo abrir Outlook · no se envió nada");self.problem("No se pudo abrir Outlook. Revise la conexión, la sesión y que el panel de carpetas esté visible en Edge.",0);return False
             folder=page.get_by_text(re.compile(r"^\s*(Elementos enviados|Sent Items)\s*$",re.I)).filter(visible=True)
             if page.url.startswith("https://outlook.") and self.search_box(page) is not None and folder.count(): break
-            if time.monotonic()>limit: self.phase.set("Outlook no está listo · no se envió nada");return False
+            if time.monotonic()>limit: self.phase.set("Outlook no está listo · no se envió nada");self.problem("Outlook no está listo. Revise la conexión, la sesión y que el panel de carpetas esté visible en Edge.",0);return False
             self.phase.set("Esperando Outlook · inicie sesión en Edge si se lo pide");yield 700
         self.phase.set("Buscando los mensajes enviados…")
         for attempt in range(3):
@@ -350,7 +398,7 @@ class Rectificacion:
             for _ in range(30):
                 yield 700
                 if any(plain(self.subject.get()) in plain(row["text"]) for row in self.page().evaluate(ROWS)): yield 1500;return True
-        self.phase.set("La búsqueda no mostró los mensajes · no se envió nada");return False
+        self.phase.set("La búsqueda no mostró los mensajes · no se envió nada");self.problem("La búsqueda no mostró los mensajes. Revise la conexión, la sesión y que el panel de carpetas esté visible en Edge.",0);return False
     def _send(self,people,review=False):
         camp=self.campaign.get();failures=sent=n=0;todo={mail:name for mail,name,_ in people};total=len(todo)
         if self.live_page() is None: self.connect()
@@ -358,16 +406,25 @@ class Rectificacion:
             # Recarga para que cada conversación se vuelva a leer justo antes de responder.
             self.net.conversations.clear();self.live_page().reload(wait_until="commit",timeout=15000);yield 3000
         if not (yield from self._open_list()): return
+        doubt=dict(self.db.execute("SELECT email,name FROM apologies WHERE campaign=? AND state='Envío incierto' AND updated<datetime('now','-2 minutes')",(camp,)).fetchall()) if not review else {}
+        drafts=0
         result=dict(seen=0,unread=0,complete=0,blocked=0);subject=self.subject.get().strip();since=self.start.get()
         self.phase.set(f"Localizando mensajes · confirmados 0 de {total}")
-        for value in self._conversations(subject,result,lambda row:any(plain(name) in row for name in todo.values())):
+        for value in self._conversations(subject,result,lambda row:any(plain(name) in row for name in [*todo.values(),*doubt.values()])):
             if not isinstance(value,tuple): yield value;continue
             text,items=value
             if not items: continue
             at=text.casefold().find(subject.casefold());own,found=assess(items,subject,since,text[at+len(subject):] if at>=0 else "")
-            found=[f for f in found if f[0] in todo]
+            found=[f for f in found if f[0] in todo or f[0] in doubt]
             if len(found)!=1: continue
+            if found[0][0] in doubt:
+                # Aclara un envío incierto con lo que Outlook muestra ahora en la conversación.
+                mail=found[0][0];name=doubt.pop(mail)
+                if any(not i.get("IsDraft") and address(i.get("From") or i.get("Sender"))[0]==own and plain(i.get("Subject"))!=plain(subject) for i in items):
+                    self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit();self.refresh();continue
+                self._release(camp,mail);todo[mail]=name;total+=1;self.refresh()
             mail,_,state,_=found[0]
+            if state=="Borrador pendiente": drafts+=1;continue
             if state!=APTO:
                 # Cambió desde la lectura, por ejemplo porque el estudiante acaba de responder.
                 self.db.execute("UPDATE recipients SET state=? WHERE campaign=? AND email=?",(state,camp,mail));self.db.commit();todo.pop(mail);self.refresh();continue
@@ -383,17 +440,17 @@ class Rectificacion:
                 sent+=1;failures=0;todo.pop(mail)
                 self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit()
             elif outcome=="uncertain":
-                self.phase.set(f"Detenido: envío incierto · confirmados {sent} · no se pudo {self.stage}");self.status.set("Compruebe ese destinatario en Elementos enviados. No se reintentará automáticamente.");return
+                self.phase.set(f"Detenido: envío incierto · confirmados {sent} · no se pudo {self.stage}");self.status.set("Compruebe ese destinatario en Elementos enviados. Al volver a pulsar Iniciar proceso, la app lo aclarará con Outlook.");self.problem(AYUDA.get(self.stage,self.stage),sent,mail,True,True);return
             elif outcome=="rejected":
                 self._release(camp,mail);self.phase.set("No se envió · descarte el borrador en Edge");self.status.set("La respuesta quedó abierta en Edge. Pulse Descartar allí para no dejar un borrador.");return
             else:
                 self._release(camp,mail);failures+=1
-                if failures>=3 or review or not sent: self.phase.set(f"Detenido · confirmados {sent} · no se pudo {self.stage}");self.status.set("No se envió esa respuesta. Envíe una captura de esta ventana y errores.log.");return
+                if failures>=3 or review or not sent: self.phase.set(f"Detenido · confirmados {sent} · no se pudo {self.stage}");self.status.set("No se envió esa respuesta. Envíe el diagnóstico.");self.problem(AYUDA.get(self.stage,self.stage),sent,mail,False,True);return
             self.refresh()
-            if not todo: break
+            if not todo and not doubt: break
             yield PAUSA
         self.phase.set(f"Envío terminado · {sent} de {total} confirmados")
-        if todo: self.status.set(f"{len(todo)} quedaron pendientes. Pulse Iniciar proceso para intentarlo de nuevo.")
+        if todo: self.status.set(f"{len(todo)} quedaron pendientes"+(f"; {drafts} tienen un borrador: descártelo en Outlook" if drafts else "")+". Luego pulse Iniciar proceso para intentarlo de nuevo.")
     def _release(self,camp,mail):
         self.db.execute("DELETE FROM apologies WHERE campaign=? AND email=? AND state='Envío incierto'",(camp,mail));self.db.commit()
     def _control(self,tab,pattern):
@@ -408,6 +465,16 @@ class Rectificacion:
         return self.net.conversations.get(same_id(cid),items) if cid else items
     def _replies(self,own,mail,items):
         return sum(1 for i in items if not i.get("IsDraft") and address(i.get("From") or i.get("Sender"))[0]==own and mail in {address(x)[0] for x in i.get("ToRecipients") or []})
+    def _dismiss(self,tab):
+        """Cierra el aviso sin aceptar un envío incompleto."""
+        zone=tab.locator('[role=dialog],[role=alertdialog]').filter(visible=True)
+        for pattern in (r"^\s*(Cancelar|Cancel|No enviar|Don.t send|Volver|Go back|Seguir editando|Keep editing|Esperar|Wait|No)\s*$",r"^\s*(Aceptar|OK|Entendido|Got it|Cerrar|Close)\s*$"):
+            choice=zone.get_by_role("button",name=re.compile(pattern,re.I)).filter(visible=True)
+            if choice.count():
+                # "Aceptar" es ambiguo si también se ofrece enviar.
+                if "Aceptar" in pattern and zone.get_by_role("button",name=re.compile(r"enviar|send|^\s*s[ií]\s*$|yes",re.I)).count(): return False
+                choice.first.click(timeout=3000);return True
+        return False
     def _explain(self,tab):
         """Registra dónde falló y los nombres de los controles, sin datos personales."""
         logger.error("Envío | paso: %s",self.stage)
@@ -419,7 +486,7 @@ class Rectificacion:
         except Exception as exc: report("Inspección de controles",exc)
     def _deliver(self,mail,name,display,own,items,review):
         """Responde al mensaje abierto. ok | rejected (el usuario no aprobó) | failed (no se pulsó Enviar) | uncertain (se pulsó y no hubo confirmación)."""
-        self.clicked=False;opened=False;self.stage="mostrar el mensaje";tab=None
+        self.clicked=False;opened=False;self.stage="mostrar el mensaje";self.notice=None;tab=None
         try:
             tab=self.page()
             if tab.locator(EDITOR).filter(visible=True).count(): raise RuntimeError("Another draft is open")
@@ -441,7 +508,7 @@ class Rectificacion:
             for _ in range(50):
                 yield 500
                 editor=tab.locator(EDITOR).filter(visible=True)
-                button=self._control(tab,r"^\s*(Enviar|Send)\b(?!.*(opciones|options|más tarde|later|coment|feedback))")
+                button=self._control(tab,SEND)
                 if editor.count() and button is not None: break
             else: raise RuntimeError("Compose unavailable")
             yield 800
@@ -459,22 +526,45 @@ class Rectificacion:
             seen=tab.evaluate(RECIPIENT,EDITOR);to=plain(seen["to"] or seen["area"])
             if seen["to"] and ({a.rstrip(".") for a in EMAIL.findall(to)}-{mail} or (own and own in to)): raise RuntimeError("Recipient mismatch")
             if not (mail in to or (display and plain(display) in to)): raise RuntimeError("Recipient not shown")
-            button=self._control(tab,r"^\s*(Enviar|Send)\b(?!.*(opciones|options|más tarde|later|coment|feedback))")
-            if button is None: raise RuntimeError("Send unavailable")
             if review:
                 tab.bring_to_front();self.phase.set("Revise la respuesta en Edge")
                 if not messagebox.askyesno("Revisar en Edge",f"Mire la ventana de Edge:\n\n• Para: {mail}\n• Texto, nombre y una sola firma\n\n¿Está correcto? Si pulsa Sí, se envía de verdad.",icon="warning",parent=self.root): return "rejected"
+            before=tab.evaluate(NOTICE)
             self.net.process();mark=len(self.net.sent);mine=self._replies(own,mail,self._current(items))
-            self.stage="confirmar el envío";self.clicked=True
-            button.click(timeout=4000)
-            for _ in range(90):
-                yield 500
-                self.page()
-                for proof in self.net.sent[mark:]:
-                    if proof["ok"] and (not proof["to"] or proof["to"]=={mail}): return "ok"
-                    logger.error("Envío | respuesta no válida | correcto: %s | destinatarios: %d",proof["ok"],len(proof["to"]));return "uncertain"
-                # Segunda evidencia: la conversación ya contiene una respuesta nuestra que no es borrador.
-                if self._replies(own,mail,self._current(items))>mine: return "ok"
+            for attempt in range(5):
+                # Espera a que la imagen de la firma termine de cargar y deje de cambiar.
+                self.stage="cargar la imagen de la firma";self.notice=None;calm=0;last=None
+                for _ in range(80):
+                    yield 500
+                    now=tab.evaluate(IMAGES,EDITOR)
+                    calm=calm+1 if now["ready"] and now["key"]==last else 0
+                    last=now["key"]
+                    if calm>=8+attempt*8: break
+                button=self._control(tab,SEND)
+                if button is None: raise RuntimeError("Send unavailable")
+                self.stage="confirmar el envío";self.clicked=True;notice=None
+                button.click(timeout=4000)
+                for _ in range(90):
+                    yield 500
+                    self.page()
+                    for proof in self.net.sent[mark:]:
+                        if proof["ok"] and (not proof["to"] or proof["to"]=={mail}): return "ok"
+                        logger.error("Envío | respuesta no válida | correcto: %s | destinatarios: %d",proof["ok"],len(proof["to"]));return "uncertain"
+                    # Segunda evidencia: la conversación ya contiene una respuesta nuestra que no es borrador.
+                    if self._replies(own,mail,self._current(items))>mine: return "ok"
+                    notice=next((t for t in tab.evaluate(NOTICE) if t not in before),None)
+                    if notice: break
+                if not notice: break
+                # Outlook mostró un aviso: solo se reintenta si la redacción sigue abierta, es decir, sin enviar.
+                logger.info("Envío | aviso de Outlook: %s",EMAIL.sub("[correo]"," ".join(notice.split()))[:250])
+                self.stage="cerrar el aviso de Outlook";self.notice=EMAIL.sub("[correo]"," ".join(notice.split()))[:250]
+                if not self._dismiss(tab): return "uncertain"
+                yield 1500
+                self.net.process()
+                if len(self.net.sent)>mark or not tab.locator(EDITOR).filter(visible=True).count(): return "uncertain"
+                self.clicked=False
+                self.notice=EMAIL.sub("[correo]"," ".join(notice.split()))[:250]
+            else: raise RuntimeError("Outlook keeps warning")
             logger.error("Envío | sin confirmación de Outlook | últimas acciones: %s",", ".join(self.net.actions));self._explain(tab);return "uncertain"
         except Exception as exc:
             report("Envío",exc);self._explain(tab)

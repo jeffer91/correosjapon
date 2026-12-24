@@ -155,6 +155,7 @@ def fail_start(operation,exc,text):
     stop_scan()
     phase.set("Búsqueda automática no disponible · revise Outlook")
     status.set(text)
+    rect.problem(text,0)
 def log_controls():
     # Solo atributos de los controles; nunca valores escritos ni texto de correos.
     try:
