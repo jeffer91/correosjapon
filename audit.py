@@ -1,3 +1,4 @@
+from diagnostics import report
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from openpyxl import Workbook
@@ -66,7 +67,9 @@ def install_audit(root, frame, db, tree, campaign, refresh, capture, status):
                 sheet.column_dimensions[col[0].column_letter].width=min(75,max(18,max(len(str(c.value or "")) for c in col)+2))
         try:
             wb.save(path);log("Exportación Excel");status.set("Excel guardado localmente. Contiene datos privados.")
-        except OSError:messagebox.showerror("Exportación","No se pudo guardar el archivo.")
+        except OSError as exc:
+            report("Exportación Excel",exc)
+            messagebox.showerror("Exportación","No se pudo guardar el archivo. Consulte Centro de errores.")
     bar=ttk.Frame(frame);bar.pack(fill="x",pady=5)
     for label,cmd in [("Captura continua asistida",start),("Detener captura",stop),("Siguiente candidato",next_candidate),("Auditoría",dashboard),("Exportar Excel",export)]:
         ttk.Button(bar,text=label,command=cmd).pack(side="left",padx=3)
