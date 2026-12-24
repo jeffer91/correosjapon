@@ -1,3 +1,4 @@
+from diagnostics import report
 import re
 from urllib.parse import urlencode
 from tkinter import ttk, messagebox, simpledialog
@@ -36,7 +37,8 @@ def install(root, frame, db, tree, campaign, get_page, status, refresh):
             db.execute("INSERT INTO apologies(campaign,email,name,state) VALUES(?,?,?,?)",(campaign.get(),email,name,"Preparación iniciada"))
             db.execute("UPDATE revision SET status=? WHERE id=?",("Disculpa en preparación",int(selection[0])))
             db.commit()
-        except Exception:
+        except Exception as exc:
+            report("Reserva de destinatario",exc)
             db.rollback()
             messagebox.showwarning("Bloqueado","No se pudo reservar el destinatario; revise el historial.")
             return
@@ -44,7 +46,8 @@ def install(root, frame, db, tree, campaign, get_page, status, refresh):
         try:
             page.context.new_page().goto("https://outlook.office.com/mail/deeplink/compose?"+urlencode({"to":email,"subject":"Rectificación del correo anterior – Universitario Japón","body":body}))
             status.set("Redacción solicitada. Compruebe cuenta, destinatario y texto en Outlook. Envíe manualmente.")
-        except Exception:
+        except Exception as exc:
+            report("Apertura de redacción",exc)
             status.set("No se confirmó apertura. Registro bloqueado para evitar duplicados; revise Outlook.")
     def history():
         win=tk.Toplevel(root); win.title("Historial local"); win.geometry("850x400")
