@@ -4,7 +4,7 @@ Regla general: ante cualquier duda no se envía. Los datos se toman de las respu
 que Outlook Web ya descarga para mostrar cada conversación en la sesión del usuario."""
 import json, re, time, unicodedata
 from collections import deque
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 from tkinter import ttk, messagebox
 from diagnostics import report, logger
 
@@ -12,7 +12,7 @@ CUERPO=("Estimado/a {name}:",
  "Le pedimos disculpas: el correo anterior se envió por un error del sistema. Por favor, no lo tome en cuenta.",
  "Saludos cordiales,\nMgs. Jefferson Villarreal\nDepartamento de Titulación\nUniversitario Japón")
 APTO="Apto"
-VIGENCIA=3*3600      # una verificación de respuestas caduca a las 3 horas
+VIGENCIA=24*3600     # vigencia de la lista; las respuestas se comprueban otra vez antes de cada envío
 PAUSA=6000           # ms entre envíos
 SALUDO=re.compile(r"(estimad|hola\b|buen[oa]s?\b|senor|srta|querid|reciba|saludos)")
 EMAIL=re.compile(r"[^\s@,;<>\"']+@[^\s@,;<>\"']+\.[^\s@,;<>\"']+")
@@ -25,7 +25,7 @@ def same_id(value): return str(value or "").replace("-","/").replace("_","+")
 class Network:
     """Guarda peticiones terminadas; se leen después, fuera del manejador."""
     def __init__(self):
-        self.pending=deque(maxlen=3000);self.conversations={};self.sent=[];self.shapes=set()
+        self.pending=deque(maxlen=3000);self.conversations={};self.sent=[];self.shapes=set();self.actions=deque(maxlen=12)
     def attach(self,context):
         self.pending.clear();self.conversations.clear();self.sent.clear()
         context.on("requestfinished",self._finished)
@@ -37,6 +37,7 @@ class Network:
             try:
                 action=re.search(r"action=(\w+)",request.url)
                 action=action.group(1) if action else urlsplit(request.url).path.rsplit("/",1)[-1]
+                self.actions.append(action)
                 payload=(request.post_data or "")+unquote(request.headers.get("x-owa-urlpostdata",""))
                 sending=action=="SendItem" or "SendAndSaveCopy" in payload or "SendOnly" in payload
                 if not sending and not re.search(r"Conversation|GetItem|graphql|gql",action,re.I): continue
@@ -144,6 +145,8 @@ RECIPIENT="""(sel) => {const read=e=>[e.innerText||'',e.value||'',...[...e.query
  const to=[...document.querySelectorAll('[contenteditable=true],input,[role=textbox],[role=combobox]')].filter(e=>vis(e)&&/^(para|to)\\b/i.test(e.getAttribute('aria-label')||'')).map(read).join(' ').trim();
  let area='';for(let p=ed&&ed.parentElement;p;p=p.parentElement){if([...p.querySelectorAll('button,[role=button],[role=menuitem]')].some(b=>vis(b)&&/^\\s*(enviar|send)\\b/i.test(b.getAttribute('aria-label')||b.innerText||''))){area=read(p).split(ed.innerText).join(' ');break}}
  return {to,area}}"""
+PANE="""() => {let out='';const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+ while(w.nextNode()){const p=w.currentNode.parentElement;if(p&&!p.closest('[role=option],[role=row],[role=listitem],[role=listbox],script,style')&&p.offsetParent!==null)out+=w.currentNode.data+' '}return out}"""
 ROWS="""() => [...document.querySelectorAll('[role=option],[role=row],[role=listitem]')].filter(e=>e.offsetParent!==null)
  .map((e,i)=>{const c=e.matches('[data-convid]')?e:e.querySelector('[data-convid]');return {conv:c?c.getAttribute('data-convid'):'',text:e.innerText||''}}).filter(r=>r.text)"""
 SCROLL="""() => {const s=new Map();for(const r of document.querySelectorAll('[role=option],[role=row],[role=listitem]')){if(r.offsetParent===null)continue;
@@ -212,14 +215,16 @@ class Rectificacion:
         self.db.commit();self.refresh()
     # --- lectura
     def read(self): self.run(self._read(),"Leyendo destinatarios…")
-    def _conversations(self,subject,result):
-        """Abre cada conversación de la lista y entrega (texto de la fila, mensajes)."""
+    def _conversations(self,subject,result,wanted=None):
+        """Abre cada conversación de la lista y entrega (texto de la fila, mensajes).
+
+        Con wanted (filtro por texto de la fila) siempre pulsa el mensaje para dejarlo abierto."""
         want=plain(subject);done=set();still=0
         while True:
             page=self.page();target=None
             for row in page.evaluate(ROWS):
                 text=" ".join(row["text"].split());key=row["conv"] or text
-                if want in plain(text) and key not in done: target=(row["conv"],text,key);break
+                if want in plain(text) and key not in done and (wanted is None or wanted(plain(text))): target=(row["conv"],text,key);break
             if target is None:
                 still=still+1 if page.evaluate(SCROLL) else 0
                 if still>=5: result["complete"]=1;return
@@ -228,9 +233,11 @@ class Rectificacion:
             items=None
             if conv:
                 items=self.net.conversations.get(same_id(conv))
-                if items is None:
+                if items is None or wanted:
                     try: page.locator('[data-convid="'+conv.replace('\\','\\\\').replace('"','\\"')+'"]').first.click(timeout=2500,position={"x":90,"y":12})
-                    except Exception as exc: report("Abrir mensaje",exc)
+                    except Exception as exc:
+                        report("Abrir mensaje",exc)
+                        if wanted: yield text,None;continue
                     for _ in range(24):
                         yield 250
                         self.page();items=self.net.conversations.get(same_id(conv))
@@ -241,6 +248,7 @@ class Rectificacion:
                     logger.error("Lectura | sin datos de conversación | identificador en filas: %s",bool(conv))
                     result["blocked"]=1;return
             yield text,items
+            if wanted: self.root.update_idletasks()
     def _drive(self,subject,result,handle):
         for value in self._conversations(subject,result):
             if isinstance(value,tuple): handle(*value);yield 60
@@ -298,7 +306,7 @@ class Rectificacion:
         return info
     def people(self):
         people=self.queue()
-        if not people: messagebox.showinfo("Sin pendientes","No hay aptos pendientes. Si la lectura tiene más de 3 horas, pulse Iniciar proceso para verificar otra vez las respuestas.")
+        if not people: messagebox.showinfo("Sin pendientes","No hay aptos pendientes. Si la lectura tiene más de 24 horas, pulse Iniciar proceso para repetirla.")
         return people
     def test(self):
         if not self.ready(): return
@@ -322,26 +330,57 @@ class Rectificacion:
         answer=messagebox.askyesnocancel("Lectura vigente",f"Hay {n} estudiantes pendientes ya verificados.\n\nSí: enviarles la respuesta ahora.\nNo: volver a leer Outlook desde el principio.",parent=self.root)
         if answer: self.send()
         return answer is not False
-    def _send(self,people,review=False):
-        camp=self.campaign.get();failures=0;sent=0
-        if self.live_page() is None: self.connect()
+    def _open_list(self):
+        """Deja Outlook en Elementos enviados con la búsqueda hecha. Devuelve True si hay resultados."""
         limit=time.monotonic()+300
         while True:
             page=self.live_page()
-            if page is None: self.phase.set("No se pudo abrir Outlook · no se envió nada");return
-            if page.url.startswith("https://outlook.") and self.search_box(page) is not None: break
-            if time.monotonic()>limit: self.phase.set("Outlook no está listo · no se envió nada");return
+            if page is None: self.phase.set("No se pudo abrir Outlook · no se envió nada");return False
+            folder=page.get_by_text(re.compile(r"^\s*(Elementos enviados|Sent Items)\s*$",re.I)).filter(visible=True)
+            if page.url.startswith("https://outlook.") and self.search_box(page) is not None and folder.count(): break
+            if time.monotonic()>limit: self.phase.set("Outlook no está listo · no se envió nada");return False
             self.phase.set("Esperando Outlook · inicie sesión en Edge si se lo pide");yield 700
-        for n,(mail,name,ref) in enumerate(people,1):
-            self.phase.set(f"Enviando {n} de {len(people)} · confirmados {sent}")
+        self.phase.set("Buscando los mensajes enviados…")
+        for attempt in range(3):
+            try:
+                folder.first.click(timeout=4000);yield 1500
+                box=self.search_box(page)
+                box.click(timeout=3000);box.fill(self.campaign.get(),timeout=3000);box.press("Enter",timeout=3000)
+            except Exception as exc: report("Búsqueda para responder",exc);yield 2000;continue
+            for _ in range(30):
+                yield 700
+                if any(plain(self.subject.get()) in plain(row["text"]) for row in self.page().evaluate(ROWS)): yield 1500;return True
+        self.phase.set("La búsqueda no mostró los mensajes · no se envió nada");return False
+    def _send(self,people,review=False):
+        camp=self.campaign.get();failures=sent=n=0;todo={mail:name for mail,name,_ in people};total=len(todo)
+        if self.live_page() is None: self.connect()
+        elif self.net.conversations:
+            # Recarga para que cada conversación se vuelva a leer justo antes de responder.
+            self.net.conversations.clear();self.live_page().reload(wait_until="commit",timeout=15000);yield 3000
+        if not (yield from self._open_list()): return
+        result=dict(seen=0,unread=0,complete=0,blocked=0);subject=self.subject.get().strip();since=self.start.get()
+        self.phase.set(f"Localizando mensajes · confirmados 0 de {total}")
+        for value in self._conversations(subject,result,lambda row:any(plain(name) in row for name in todo.values())):
+            if not isinstance(value,tuple): yield value;continue
+            text,items=value
+            if not items: continue
+            at=text.casefold().find(subject.casefold());own,found=assess(items,subject,since,text[at+len(subject):] if at>=0 else "")
+            found=[f for f in found if f[0] in todo]
+            if len(found)!=1: continue
+            mail,_,state,_=found[0]
+            if state!=APTO:
+                # Cambió desde la lectura, por ejemplo porque el estudiante acaba de responder.
+                self.db.execute("UPDATE recipients SET state=? WHERE campaign=? AND email=?",(state,camp,mail));self.db.commit();todo.pop(mail);self.refresh();continue
+            name=todo[mail];n+=1
+            display=next((address(x)[1] for i in items for x in i.get("ToRecipients") or [] if address(x)[0]==mail),"")
+            self.phase.set(f"Enviando {n} de {total} · confirmados {sent}")
             self.db.execute("INSERT INTO apologies(campaign,email,name,state) VALUES(?,?,?,?)",(camp,mail,name,"Envío incierto"));self.db.commit()
-            outcome="uncertain"
-            try: outcome=yield from self._deliver(mail,name,ref,review)
+            try: outcome=yield from self._deliver(mail,name,display,own,items,review)
             except GeneratorExit:
                 if not self.clicked: self._release(camp,mail)
                 raise
             if outcome=="ok":
-                sent+=1;failures=0
+                sent+=1;failures=0;todo.pop(mail)
                 self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit()
             elif outcome=="uncertain":
                 self.phase.set(f"Detenido: envío incierto · confirmados {sent} · no se pudo {self.stage}");self.status.set("Compruebe ese destinatario en Elementos enviados. No se reintentará automáticamente.");return
@@ -351,8 +390,10 @@ class Rectificacion:
                 self._release(camp,mail);failures+=1
                 if failures>=3 or review or not sent: self.phase.set(f"Detenido · confirmados {sent} · no se pudo {self.stage}");self.status.set("No se envió esa respuesta. Envíe una captura de esta ventana y errores.log.");return
             self.refresh()
-            if n<len(people): yield PAUSA
-        self.phase.set(f"Envío terminado · {sent} de {len(people)} confirmados")
+            if not todo: break
+            yield PAUSA
+        self.phase.set(f"Envío terminado · {sent} de {total} confirmados")
+        if todo: self.status.set(f"{len(todo)} quedaron pendientes. Pulse Iniciar proceso para intentarlo de nuevo.")
     def _release(self,camp,mail):
         self.db.execute("DELETE FROM apologies WHERE campaign=? AND email=? AND state='Envío incierto'",(camp,mail));self.db.commit()
     def _control(self,tab,pattern):
@@ -361,32 +402,37 @@ class Rectificacion:
         for role in ("button","menuitem"):
             found=tab.get_by_role(role,name=pattern).filter(visible=True)
             if found.count(): return found.first
+    def _current(self,items):
+        cid=next((i["ConversationId"] for i in items if i.get("ConversationId")),None)
+        cid=cid.get("Id") if isinstance(cid,dict) else cid
+        return self.net.conversations.get(same_id(cid),items) if cid else items
+    def _replies(self,own,mail,items):
+        return sum(1 for i in items if not i.get("IsDraft") and address(i.get("From") or i.get("Sender"))[0]==own and mail in {address(x)[0] for x in i.get("ToRecipients") or []})
     def _explain(self,tab):
         """Registra dónde falló y los nombres de los controles, sin datos personales."""
         logger.error("Envío | paso: %s",self.stage)
+        if tab is None: return
         try:
             logger.info("Envío | página: %s",re.sub(r"[^/]{25,}","[id]",urlsplit(tab.url).netloc+urlsplit(tab.url).path))
             for label in tab.evaluate("() => [...document.querySelectorAll('[contenteditable=true],[role=textbox],button,[role=button],[role=menuitem]')].filter(e=>e.offsetParent!==null).slice(0,150).map(e=>e.tagName+' '+(e.getAttribute('role')||'')+' ; '+(e.getAttribute('aria-label')||e.title||(e.isContentEditable?'(editable)':e.innerText)||''))"):
                 if re.search(r"env|send|respon|reply|cuerpo|body|; para\b|; to\b|descart|discard|editable",label,re.I): logger.info("Control | %s",EMAIL.sub("[correo]",label[:60]))
         except Exception as exc: report("Inspección de controles",exc)
-    def _deliver(self,mail,name,ref,review):
-        """Responde dentro del mensaje original. ok | rejected (el usuario no aprobó) | failed (no se pulsó Enviar) | uncertain (se pulsó y no hubo confirmación)."""
-        self.clicked=False;tab=None;keep=False;opened=False;self.stage="abrir el mensaje"
+    def _deliver(self,mail,name,display,own,items,review):
+        """Responde al mensaje abierto. ok | rejected (el usuario no aprobó) | failed (no se pulsó Enviar) | uncertain (se pulsó y no hubo confirmación)."""
+        self.clicked=False;opened=False;self.stage="mostrar el mensaje";tab=None
         try:
-            main=self.page();host="https://"+urlsplit(main.url).netloc;code=quote(ref,safe="")
-            tab=main.context.new_page()
-            links=[host+"/mail/deeplink/read/"+code,"https://outlook.office365.com/owa/?ItemID="+code+"&exvsurl=1&viewmodel=ReadMessageItem"]
-            reply=None
-            for link in links:
-                try: tab.goto(link,wait_until="commit",timeout=15000)
-                except Exception as exc: report("Abrir mensaje para responder",exc);continue
-                for _ in range(40):
-                    yield 500
-                    if plain(self.subject.get()) not in plain(tab.locator("body").inner_text(timeout=3000)): continue
-                    self.stage="encontrar el botón Responder"
-                    found=self._control(tab,r"^\s*(Responder|Reply)\s*$")
-                    if found is not None: reply=found;break
+            tab=self.page()
+            if tab.locator(EDITOR).filter(visible=True).count(): raise RuntimeError("Another draft is open")
+            for _ in range(24):
+                yield 400
+                # El panel de lectura (fuera de la lista) debe mostrar ya a este estudiante.
+                if plain(name) in plain(tab.evaluate(PANE)): break
+            else: raise RuntimeError("Message not shown")
+            self.stage="encontrar el botón Responder";reply=None
+            for _ in range(20):
+                reply=self._control(tab,r"^\s*(Responder|Reply)\s*$")
                 if reply is not None: break
+                yield 400
             if reply is None: raise RuntimeError("Reply unavailable")
             yield 700
             self.stage="abrir la respuesta"
@@ -411,15 +457,14 @@ class Rectificacion:
             if squash(editor.inner_text(timeout=2000)).count(squash("".join(text)))!=1: raise RuntimeError("Body mismatch")
             self.stage="comprobar el destinatario"
             seen=tab.evaluate(RECIPIENT,EDITOR);to=plain(seen["to"] or seen["area"])
-            own=(self.info() or ("",))[0]
             if seen["to"] and ({a.rstrip(".") for a in EMAIL.findall(to)}-{mail} or (own and own in to)): raise RuntimeError("Recipient mismatch")
-            if not (mail in to or set(w for w in plain(name).split() if len(w)>3)&set(re.findall(r"\w+",to))): raise RuntimeError("Recipient not shown")
+            if not (mail in to or (display and plain(display) in to)): raise RuntimeError("Recipient not shown")
             button=self._control(tab,r"^\s*(Enviar|Send)\b(?!.*(opciones|options|más tarde|later|coment|feedback))")
             if button is None: raise RuntimeError("Send unavailable")
             if review:
                 tab.bring_to_front();self.phase.set("Revise la respuesta en Edge")
-                if not messagebox.askyesno("Revisar en Edge",f"Mire la ventana de Edge:\n\n• Para: {mail}\n• Texto, nombre y una sola firma\n\n¿Está correcto? Si pulsa Sí, se envía de verdad.",icon="warning",parent=self.root): keep=True;return "rejected"
-            self.net.process();mark=len(self.net.sent)
+                if not messagebox.askyesno("Revisar en Edge",f"Mire la ventana de Edge:\n\n• Para: {mail}\n• Texto, nombre y una sola firma\n\n¿Está correcto? Si pulsa Sí, se envía de verdad.",icon="warning",parent=self.root): return "rejected"
+            self.net.process();mark=len(self.net.sent);mine=self._replies(own,mail,self._current(items))
             self.stage="confirmar el envío";self.clicked=True
             button.click(timeout=4000)
             for _ in range(90):
@@ -428,7 +473,9 @@ class Rectificacion:
                 for proof in self.net.sent[mark:]:
                     if proof["ok"] and (not proof["to"] or proof["to"]=={mail}): return "ok"
                     logger.error("Envío | respuesta no válida | correcto: %s | destinatarios: %d",proof["ok"],len(proof["to"]));return "uncertain"
-            logger.error("Envío | sin confirmación de Outlook");return "uncertain"
+                # Segunda evidencia: la conversación ya contiene una respuesta nuestra que no es borrador.
+                if self._replies(own,mail,self._current(items))>mine: return "ok"
+            logger.error("Envío | sin confirmación de Outlook | últimas acciones: %s",", ".join(self.net.actions));self._explain(tab);return "uncertain"
         except Exception as exc:
             report("Envío",exc);self._explain(tab)
             if self.clicked: return "uncertain"
@@ -441,7 +488,3 @@ class Rectificacion:
                         if sure.count(): sure.first.click(timeout=2000);tab.wait_for_timeout(500)
                 except Exception as exc2: report("Descartar borrador",exc2)
             return "failed"
-        finally:
-            try:
-                if tab and not keep and not tab.is_closed(): tab.close()
-            except Exception as exc: report("Cerrar redacción",exc)
