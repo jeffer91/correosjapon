@@ -36,7 +36,7 @@ def connect():
                 pw.stop()
             context = page = pw = None
             pw = sync_playwright().start()
-            context = pw.chromium.launch_persistent_context(str(ROOT / "edge"), channel="msedge", headless=False)
+            context = pw.chromium.launch_persistent_context(str(ROOT / "edge"), channel="msedge", headless=False, chromium_sandbox=True)
             page = context.pages[0] if context.pages else context.new_page()
             page.goto("https://outlook.cloud.microsoft/mail/")
         status.set("Edge abierto. Inicie sesión y seleccione el buzón correcto.")
@@ -148,13 +148,29 @@ def initiate():
     if not campaign.get():
         phase.set("Búsqueda no preparada");return
     try:
-        box=page.get_by_role("searchbox").filter(visible=True)
-        if box.count()!=1:
-            box=page.locator('input[placeholder*="Search" i], input[placeholder*="Buscar" i]').filter(visible=True)
-        if box.count()!=1:
+        phase.set("Localizando Elementos enviados…");root.update_idletasks()
+        sent=page.get_by_text(re.compile(r"^(Elementos enviados|Sent Items)$",re.I)).first
+        sent.wait_for(state="visible",timeout=20000)
+        sent.click(timeout=5000)
+        phase.set("Localizando buscador de Outlook…");root.update_idletasks()
+        selectors=['input[placeholder*="Buscar" i]:visible','input[aria-label*="Buscar" i]:visible','input[placeholder*="Search" i]:visible','[role="searchbox"]:visible','[role="combobox"][aria-label*="Buscar" i]:visible','[role="combobox"][aria-label*="Search" i]:visible']
+        box=None
+        for selector in selectors:
+            candidate=page.locator(selector)
+            if candidate.count()==1:
+                box=candidate.first;break
+        if box is None:
+            trigger=page.get_by_text("Buscar",exact=True).first
+            trigger.click(timeout=5000)
+            for selector in selectors:
+                candidate=page.locator(selector)
+                if candidate.count()==1:
+                    box=candidate.first;break
+        if box is None:
             raise RuntimeError("Search control unavailable")
-        box.fill(campaign.get(),timeout=3000)
-        box.press("Enter",timeout=3000)
+        box.click(timeout=5000)
+        box.fill(campaign.get(),timeout=5000)
+        box.press("Enter",timeout=5000)
         status.set("Búsqueda iniciada. Verifique el alcance de enviados en Outlook.")
         scanning=True;scan_round=0;stable_rounds=0;last_count=-1
         launch.configure(state="disabled");progress.start(15)
@@ -162,6 +178,8 @@ def initiate():
         scan_timer=root.after(3500,scan_step)
     except Exception as exc:
         report("Búsqueda automática",exc)
+        progress.stop()
+        launch.configure(state="normal")
         phase.set("Búsqueda automática no disponible · revise Outlook")
         status.set("Consulta copiada. Inicie sesión, seleccione Enviados y pegue la consulta; luego pulse Capturar.")
 def close():
