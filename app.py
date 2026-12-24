@@ -20,7 +20,12 @@ campaign = tk.StringVar()
 def connect():
     global pw, context, page
     try:
-        if context is None:
+        if context is None or page is None or page.is_closed():
+            if context:
+                context.close()
+            if pw:
+                pw.stop()
+            context = page = pw = None
             pw = sync_playwright().start()
             context = pw.chromium.launch_persistent_context(str(ROOT / "edge"), channel="msedge", headless=False)
             page = context.pages[0] if context.pages else context.new_page()
@@ -36,13 +41,14 @@ def search():
             raise RuntimeError()
         query = 'subject:"' + subject.get().strip() + '" sent:>=' + date.fromisoformat(start.get()).strftime("%m/%d/%Y")
         campaign.set(query)
+        refresh()
         root.clipboard_clear()
         root.clipboard_append(query)
         status.set("Consulta copiada. En Outlook seleccione Elementos enviados y pegue la búsqueda.")
     except Exception:
         status.set("Verifique conexión, asunto y fecha AAAA-MM-DD.")
 def capture():
-    if page is None or not campaign.get():
+    if page is None or not campaign.get() or subject.get().strip() not in campaign.get():
         status.set("Prepare primero la búsqueda."); return
     try:
         if not page.url.startswith(("https://outlook.cloud.microsoft/", "https://outlook.office.com/")): raise RuntimeError()
@@ -58,6 +64,7 @@ def capture():
         refresh()
         status.set(f"{count} filas visibles coincidentes. Desplace la lista y repita. Cobertura no verificada.")
     except Exception:
+        db.rollback()
         status.set("No se pudo leer la lista. Revise Outlook; no se certifica cobertura.")
 def refresh():
     tree.delete(*tree.get_children())
