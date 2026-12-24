@@ -85,7 +85,8 @@ def recipients_in(payload):
         if isinstance(n,list): stack.extend(n)
         elif isinstance(n,dict):
             for k,v in n.items():
-                if k in("ToRecipients","CcRecipients","BccRecipients"): out.update(a.lower() for a in EMAIL.findall(json.dumps(v)))
+                # Solo la dirección real: otros campos (SIP, nombre) repiten la misma persona con otro texto.
+                if k in("ToRecipients","CcRecipients","BccRecipients"): out.update(filter(None,(address(x)[0] for x in v or [])))
                 else: stack.append(v)
     return out
 def address(value):
@@ -407,7 +408,7 @@ class Rectificacion:
             self.net.conversations.clear();self.live_page().reload(wait_until="commit",timeout=15000);yield 3000
         if not (yield from self._open_list()): return
         doubt=dict(self.db.execute("SELECT email,name FROM apologies WHERE campaign=? AND state='Envío incierto' AND updated<datetime('now','-2 minutes')",(camp,)).fetchall()) if not review else {}
-        drafts=0
+        drafts=unclear=0
         result=dict(seen=0,unread=0,complete=0,blocked=0);subject=self.subject.get().strip();since=self.start.get()
         self.phase.set(f"Localizando mensajes · confirmados 0 de {total}")
         for value in self._conversations(subject,result,lambda row:any(plain(name) in row for name in [*todo.values(),*doubt.values()])):
@@ -422,7 +423,9 @@ class Rectificacion:
                 mail=found[0][0];name=doubt.pop(mail)
                 if any(not i.get("IsDraft") and address(i.get("From") or i.get("Sender"))[0]==own and plain(i.get("Subject"))!=plain(subject) for i in items):
                     self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit();self.refresh();continue
-                self._release(camp,mail);todo[mail]=name;total+=1;self.refresh()
+                # Sin respuesta visible solo se libera si quedó como borrador; si no, sigue incierto para no duplicar.
+                if any(i.get("IsDraft") for i in items): self._release(camp,mail);todo[mail]=name;total+=1;self.refresh()
+                else: unclear+=1;continue
             mail,_,state,_=found[0]
             if state=="Borrador pendiente": drafts+=1;continue
             if state!=APTO:
@@ -439,6 +442,9 @@ class Rectificacion:
             if outcome=="ok":
                 sent+=1;failures=0;todo.pop(mail)
                 self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit()
+                if self.extra:
+                    self.refresh();self.phase.set(f"Detenido · confirmados {sent} · la respuesta incluyó a otra persona")
+                    self.problem("La respuesta salió, pero también incluyó otra dirección: "+", ".join(sorted(self.extra))+". Revise por qué antes de continuar.",sent,mail);return
             elif outcome=="uncertain":
                 self.phase.set(f"Detenido: envío incierto · confirmados {sent} · no se pudo {self.stage}");self.status.set("Compruebe ese destinatario en Elementos enviados. Al volver a pulsar Iniciar proceso, la app lo aclarará con Outlook.");self.problem(AYUDA.get(self.stage,self.stage),sent,mail,True,True);return
             elif outcome=="rejected":
@@ -450,6 +456,7 @@ class Rectificacion:
             if not todo and not doubt: break
             yield PAUSA
         self.phase.set(f"Envío terminado · {sent} de {total} confirmados")
+        if unclear: self.status.set(f"{unclear} envío(s) siguen inciertos: compruébelos en Elementos enviados.")
         if todo: self.status.set(f"{len(todo)} quedaron pendientes"+(f"; {drafts} tienen un borrador: descártelo en Outlook" if drafts else "")+". Luego pulse Iniciar proceso para intentarlo de nuevo.")
     def _release(self,camp,mail):
         self.db.execute("DELETE FROM apologies WHERE campaign=? AND email=? AND state='Envío incierto'",(camp,mail));self.db.commit()
@@ -486,7 +493,7 @@ class Rectificacion:
         except Exception as exc: report("Inspección de controles",exc)
     def _deliver(self,mail,name,display,own,items,review):
         """Responde al mensaje abierto. ok | rejected (el usuario no aprobó) | failed (no se pulsó Enviar) | uncertain (se pulsó y no hubo confirmación)."""
-        self.clicked=False;opened=False;self.stage="mostrar el mensaje";self.notice=None;tab=None
+        self.extra=set();self.clicked=False;opened=False;self.stage="mostrar el mensaje";self.notice=None;tab=None
         try:
             tab=self.page()
             if tab.locator(EDITOR).filter(visible=True).count(): raise RuntimeError("Another draft is open")
@@ -515,6 +522,10 @@ class Rectificacion:
             self.stage="escribir el texto"
             editor=editor.first;editor.click(timeout=3000,position={"x":15,"y":10});tab.keyboard.press("Control+Home")
             text=[p.format(name=name) for p in CUERPO]
+            # Si Outlook ya puso su firma, no se escribe otra.
+            signed=editor.evaluate("e=>{const s=e.querySelector('#Signature');return !!s&&(s.innerText.trim().length>0||!!s.querySelector('img'))}")
+            if signed: text[-1]=text[-1].split("\n")[0]
+            if signed not in self.net.shapes: self.net.shapes.add(signed);logger.info("Envío | firma de Outlook presente: %s",signed)
             for p in text:
                 for line in p.split("\n"): tab.keyboard.insert_text(line);tab.keyboard.press("Enter")
                 tab.keyboard.press("Enter")
@@ -548,8 +559,10 @@ class Rectificacion:
                     yield 500
                     self.page()
                     for proof in self.net.sent[mark:]:
-                        if proof["ok"] and (not proof["to"] or proof["to"]=={mail}): return "ok"
-                        logger.error("Envío | respuesta no válida | correcto: %s | destinatarios: %d",proof["ok"],len(proof["to"]));return "uncertain"
+                        if proof["ok"] and (not proof["to"] or mail in proof["to"]):
+                            self.extra=proof["to"]-{mail,own}
+                            return "ok"
+                        logger.error("Envío | respuesta no válida | correcto: %s | destinatarios: %d | incluye al estudiante: %s",proof["ok"],len(proof["to"]),mail in proof["to"]);return "uncertain"
                     # Segunda evidencia: la conversación ya contiene una respuesta nuestra que no es borrador.
                     if self._replies(own,mail,self._current(items))>mine: return "ok"
                     notice=next((t for t in tab.evaluate(NOTICE) if t not in before),None)
