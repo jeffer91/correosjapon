@@ -11,7 +11,7 @@ db.execute("CREATE TABLE IF NOT EXISTS revision (id INTEGER PRIMARY KEY, campaig
 db.commit()
 pw = context = page = None
 root = tk.Tk()
-root.title("Correos Japón | Bloque 1")
+root.title("Correos Japón | Bloques 1 y 2")
 root.geometry("1050x650")
 subject = tk.StringVar(value="IMPORTANTE: requisitos pendientes de titulación - Universitario Japón")
 start = tk.StringVar(value="2026-12-14")
@@ -79,7 +79,7 @@ def close():
         db.close(); root.destroy()
 frame = ttk.Frame(root,padding=18); frame.pack(fill="both",expand=True)
 ttk.Label(frame,text="Correos Japón",font=("Segoe UI",22,"bold")).pack(anchor="w")
-ttk.Label(frame,text="Lectura y clasificación preliminar · Sin envíos").pack(anchor="w",pady=8)
+ttk.Label(frame,text="Lectura, revisión y preparación de disculpas").pack(anchor="w",pady=8)
 ttk.Label(frame,text="Asunto original").pack(anchor="w")
 ttk.Entry(frame,textvariable=subject).pack(fill="x")
 ttk.Label(frame,text="Desde (AAAA-MM-DD)").pack(anchor="w")
@@ -97,4 +97,6 @@ for value in ["Respondió","Respondimos","Disculpa enviada","Borrador","Candidat
     ttk.Button(actions,text=value,command=lambda v=value:classify(v)).pack(side="left",padx=2)
 ttk.Label(frame,textvariable=status,wraplength=980).pack(anchor="w")
 root.protocol("WM_DELETE_WINDOW",close)
+from apologies import install
+install(root, frame, db, tree, campaign, lambda: page, status, refresh)
 root.mainloop()
