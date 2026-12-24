@@ -6,6 +6,8 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CorreosJapon"
 ROOT.mkdir(parents=True, exist_ok=True)
+from diagnostics import setup, report, install as install_diagnostics
+setup(ROOT)
 db = sqlite3.connect(ROOT / "registro.sqlite")
 db.execute("CREATE TABLE IF NOT EXISTS revision (id INTEGER PRIMARY KEY, campaign TEXT, evidence TEXT, status TEXT, UNIQUE(campaign,evidence))")
 db.commit()
@@ -31,7 +33,8 @@ def connect():
             page = context.pages[0] if context.pages else context.new_page()
             page.goto("https://outlook.cloud.microsoft/mail/")
         status.set("Edge abierto. Inicie sesión y seleccione el buzón correcto.")
-    except Exception:
+    except Exception as exc:
+        report("Conexión Outlook",exc)
         status.set("No se pudo abrir Edge. Revise instalación y políticas institucionales.")
 def search():
     try:
@@ -45,7 +48,8 @@ def search():
         root.clipboard_clear()
         root.clipboard_append(query)
         status.set("Consulta copiada. En Outlook seleccione Elementos enviados y pegue la búsqueda.")
-    except Exception:
+    except Exception as exc:
+        report("Búsqueda",exc)
         status.set("Verifique conexión, asunto y fecha AAAA-MM-DD.")
 def capture():
     if page is None or not campaign.get() or subject.get().strip() not in campaign.get():
@@ -63,7 +67,8 @@ def capture():
         db.commit()
         refresh()
         status.set(f"{count} filas visibles coincidentes. Desplace la lista y repita. Cobertura no verificada.")
-    except Exception:
+    except Exception as exc:
+        report("Captura",exc)
         db.rollback()
         status.set("No se pudo leer la lista. Revise Outlook; no se certifica cobertura.")
 def refresh():
@@ -108,4 +113,5 @@ from apologies import install
 install(root, frame, db, tree, campaign, lambda: page, status, refresh)
 from audit import install_audit
 install_audit(root, frame, db, tree, campaign, refresh, capture, status)
+install_diagnostics(root, frame, db, lambda: page, status)
 root.mainloop()
