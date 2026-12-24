@@ -5,7 +5,7 @@ que Outlook Web ya descarga para mostrar cada conversación en la sesión del us
 import json, re, time, unicodedata
 from collections import deque
 from urllib.parse import quote, unquote, urlsplit
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox
 from diagnostics import report, logger
 
 CUERPO=("Estimado/a {name}:",
@@ -14,6 +14,7 @@ CUERPO=("Estimado/a {name}:",
 APTO="Apto"
 VIGENCIA=3*3600      # una verificación de respuestas caduca a las 3 horas
 PAUSA=6000           # ms entre envíos
+SALUDO=re.compile(r"(estimad|hola\b|buen[oa]s?\b|senor|srta|querid|reciba|saludos)")
 EMAIL=re.compile(r"[^\s@,;<>\"']+@[^\s@,;<>\"']+\.[^\s@,;<>\"']+")
 
 def plain(text):
@@ -97,6 +98,7 @@ def full_name(texts,display,mail):
         m=re.match(r"\s*(?:.{0,25}?\d{1,2}[:/]\d{2}(?:/\d{2,4})?\s+(?:[ap]\.?\s?m\.?\s+)?)?([^\W\d_][^\d.,;:…@]{4,80}?)\s*(?:\.|…|,|\n)",text or "")
         if not m: continue
         name=" ".join(m.group(1).split());words=[w for w in plain(name).split() if len(w)>2]
+        if SALUDO.match(plain(name)): continue
         if len(words)>=2 and any(w in known or (len(w)>3 and w in local) for w in words): return name
     return ""
 def assess(items,subject,since,row_tail):
@@ -142,19 +144,27 @@ SCROLL="""() => {const s=new Map();for(const r of document.querySelectorAll('[ro
  if(!s.size)return true;const p=[...s].sort((a,b)=>b[1]-a[1])[0][0];const end=p.scrollTop+p.clientHeight>=p.scrollHeight-5;p.scrollTop+=Math.max(100,p.clientHeight*0.7);return end}"""
 
 class Rectificacion:
-    def __init__(self,root,parent,db,campaign,subject,start,live_page,search_box,net,status,phase,busy):
-        self.__dict__.update(root=root,db=db,campaign=campaign,subject=subject,start=start,live_page=live_page,search_box=search_box,net=net,status=status,phase=phase,busy=busy)
+    def __init__(self,root,parent,db,campaign,subject,start,live_page,search_box,net,status,phase,busy,connect):
+        self.__dict__.update(root=root,db=db,campaign=campaign,subject=subject,start=start,live_page=live_page,search_box=search_box,net=net,status=status,phase=phase,busy=busy,connect=connect)
         self.job=self.timer=None
         db.execute("CREATE TABLE IF NOT EXISTS recipients(campaign TEXT,email TEXT COLLATE NOCASE,name TEXT,state TEXT,checked REAL,item TEXT,PRIMARY KEY(campaign,email))")
         db.execute("CREATE TABLE IF NOT EXISTS reads(campaign TEXT PRIMARY KEY,own TEXT,seen INTEGER,unread INTEGER,complete INTEGER,tested INTEGER DEFAULT 0,finished REAL)")
         db.commit()
         bar=ttk.Frame(parent);bar.pack(fill="x",pady=6)
-        for label,cmd in (("1. Revisar la primera respuesta",self.test),("2. Responder a los demás…",self.send),("Excluir seleccionado",self.exclude)):
+        for label,cmd in (("Enviar a todos los aptos",self.send),("Revisar una antes (opcional)",self.test),("Excluir seleccionado",self.exclude)):
             ttk.Button(bar,text=label,command=cmd).pack(side="left",padx=3)
         self.tree=ttk.Treeview(parent,columns=("email","name","state"),show="headings",selectmode="extended")
         for col,text,width in (("email","Correo",330),("name","Nombre",360),("state","Estado",260)):
             self.tree.heading(col,text=text);self.tree.column(col,width=width)
         self.tree.pack(fill="both",expand=True)
+        for camp,mail,name in db.execute("SELECT campaign,email,name FROM recipients WHERE state=?",(APTO,)).fetchall():
+            if SALUDO.match(plain(name)): db.execute("UPDATE recipients SET state='Revisar nombre' WHERE campaign=? AND email=?",(camp,mail))
+        db.commit()
+        # Reutiliza una lectura completa y vigente al volver a abrir la aplicación.
+        last=db.execute("SELECT campaign FROM reads WHERE complete=1 AND finished>? ORDER BY finished DESC LIMIT 1",(time.time()-VIGENCIA,)).fetchone()
+        if last:
+            campaign.set(last[0]);self.refresh()
+            if self.queue(): phase.set("Lectura anterior vigente · aún no termina el envío");status.set("Pulse Iniciar proceso para enviar las respuestas pendientes.")
     # --- ejecución por pasos: cada yield devuelve el control a la ventana
     def run(self,job,title):
         if self.job: return
@@ -266,8 +276,12 @@ class Rectificacion:
         ok=int(result["complete"] and prior["complete"] and not prior["unread"] and len(owners)==1)
         self.db.execute("UPDATE reads SET own=?,seen=?,unread=?,complete=?,finished=? WHERE campaign=?",(next(iter(owners)) if len(owners)==1 else "",result["seen"],result["unread"],ok,time.time(),camp))
         self.db.commit()
-        self.phase.set("Lectura terminada · revise la lista antes de enviar" if ok else "Lectura incompleta · envío bloqueado")
+        self.phase.set("Lectura terminada · todavía no se ha enviado nada" if ok else "Lectura incompleta · envío bloqueado")
         self.status.set(f"{result['seen']} conversaciones; {result['unread']} sin leer. Cuenta: {', '.join(owners) or 'no identificada'}.")
+        people=self.queue() if ok else []
+        if people:
+            if self.approve(self.info(),people): yield from self._send(people)
+            else: self.status.set("No se envió nada. Pulse «Enviar a todos los aptos» cuando quiera continuar.")
     # --- envío
     def ready(self):
         info=self.info()
@@ -284,17 +298,33 @@ class Rectificacion:
         people=self.people()
         if people and messagebox.askyesno("Primera respuesta",f"Se redactará en Edge la respuesta para:\n\n{people[0][0]}\n\nNo se enviará hasta que usted la revise y lo confirme. ¿Continuar?"): self.run(self._send(people[:1],True),"Preparando la primera respuesta…")
     def send(self):
+        """Una sola confirmación; después responde a todos los aptos sin intervención."""
         info=self.ready()
-        if not info: return
-        if not info[4]: messagebox.showwarning("Falta la revisión","Use primero «Revisar la primera respuesta».");return
-        people=self.people()
-        if not people: return
-        n=simpledialog.askinteger("Cantidad",f"Hay {len(people)} aptos pendientes.\n¿A cuántos desea responder ahora?",initialvalue=min(5,len(people)),minvalue=1,maxvalue=len(people),parent=self.root)
-        if not n: return
-        extra=f"\nAtención: {info[2]} conversaciones no se pudieron leer y no están incluidas." if info[2] else ""
-        if messagebox.askyesno("Confirmar envío",f"Se enviarán {n} respuestas reales desde:\n{info[0]}\n\nPrimera: {people[0][0]}\nÚltima: {people[n-1][0]}\n{extra}\nNo se puede deshacer. ¿Enviar?",icon="warning"): self.run(self._send(people[:n]),"Enviando respuestas…")
+        people=self.people() if info else None
+        if people and self.approve(info,people): self.run(self._send(people),"Enviando respuestas…")
+    def approve(self,info,people):
+        extra=f"\nNo incluye {info[2]} conversación(es) que no se pudieron leer." if info[2] else ""
+        text="\n\n".join(CUERPO).format(name="[Nombre]")
+        return messagebox.askyesno("Confirmar envío automático",f"Se responderá a {len(people)} estudiantes desde:\n{info[0]}\n{extra}\n\n{text}\n\nNo se puede deshacer. ¿Enviar todas?",icon="warning",parent=self.root)
+    def resume(self):
+        """Al pulsar Iniciar: continúa con una lectura vigente. True si ya no hay que leer."""
+        info=self.info()
+        if not info or not info[3] or not info[0]: return False
+        n=len(self.queue())
+        if not n: return False
+        answer=messagebox.askyesnocancel("Lectura vigente",f"Hay {n} estudiantes pendientes ya verificados.\n\nSí: enviarles la respuesta ahora.\nNo: volver a leer Outlook desde el principio.",parent=self.root)
+        if answer: self.send()
+        return answer is not False
     def _send(self,people,review=False):
         camp=self.campaign.get();failures=0;sent=0
+        if self.live_page() is None: self.connect()
+        limit=time.monotonic()+300
+        while True:
+            page=self.live_page()
+            if page is None: self.phase.set("No se pudo abrir Outlook · no se envió nada");return
+            if page.url.startswith("https://outlook.") and self.search_box(page) is not None: break
+            if time.monotonic()>limit: self.phase.set("Outlook no está listo · no se envió nada");return
+            self.phase.set("Esperando Outlook · inicie sesión en Edge si se lo pide");yield 700
         for n,(mail,name,ref) in enumerate(people,1):
             self.phase.set(f"Enviando {n} de {len(people)} · confirmados {sent}")
             self.db.execute("INSERT INTO apologies(campaign,email,name,state) VALUES(?,?,?,?)",(camp,mail,name,"Envío incierto"));self.db.commit()
@@ -305,7 +335,6 @@ class Rectificacion:
                 raise
             if outcome=="ok":
                 sent+=1;failures=0
-                if review: self.db.execute("UPDATE reads SET tested=1 WHERE campaign=?",(camp,))
                 self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit()
             elif outcome=="uncertain":
                 self.phase.set(f"Detenido: envío incierto · confirmados {sent}");self.status.set("Compruebe ese destinatario en Elementos enviados. No se reintentará automáticamente.");return

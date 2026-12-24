@@ -167,6 +167,7 @@ def log_controls():
 def initiate():
     global scanning,start_deadline
     if scanning or rect.job:return
+    if rect.resume():return
     phase.set("Abriendo Outlook…");root.update_idletasks()
     campaign.set("")
     connect()
@@ -275,7 +276,7 @@ ttk.Label(frame,textvariable=status,wraplength=980).pack(anchor="w")
 root.protocol("WM_DELETE_WINDOW",close)
 from apologies import install
 install(root, advanced, db, tree, campaign, live_page, status, refresh)
-rect=Rectificacion(root,people_tab,db,campaign,subject,start,live_page,search_box,net,status,phase,busy)
+rect=Rectificacion(root,people_tab,db,campaign,subject,start,live_page,search_box,net,status,phase,busy,connect)
 from audit import install_audit
 install_audit(root, advanced, db, tree, campaign, refresh, capture, status)
 install_diagnostics(root, advanced, db, live_page, status)
