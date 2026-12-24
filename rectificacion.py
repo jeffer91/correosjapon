@@ -1,0 +1,375 @@
+"""Lee los destinatarios reales de los correos enviados y envía las rectificaciones.
+
+Regla general: ante cualquier duda no se envía. Los datos se toman de las respuestas
+que Outlook Web ya descarga para mostrar cada conversación en la sesión del usuario."""
+import json, re, time, unicodedata
+from collections import deque
+from urllib.parse import quote, unquote, urlsplit
+from tkinter import ttk, messagebox, simpledialog
+from diagnostics import report, logger
+
+CUERPO=("Estimado/a {name}:",
+ "Le pedimos disculpas: el correo anterior se envió por un error del sistema. Por favor, no lo tome en cuenta.",
+ "Saludos cordiales,\nMgs. Jefferson Villarreal\nDepartamento de Titulación\nUniversitario Japón")
+APTO="Apto"
+VIGENCIA=3*3600      # una verificación de respuestas caduca a las 3 horas
+PAUSA=6000           # ms entre envíos
+EMAIL=re.compile(r"[^\s@,;<>\"']+@[^\s@,;<>\"']+\.[^\s@,;<>\"']+")
+
+def plain(text):
+    text=unicodedata.normalize("NFKD",str(text or "")).casefold()
+    return " ".join("".join(c for c in text if not unicodedata.combining(c)).split())
+def same_id(value): return str(value or "").replace("-","/").replace("_","+")
+
+class Network:
+    """Guarda peticiones terminadas; se leen después, fuera del manejador."""
+    def __init__(self):
+        self.pending=deque(maxlen=3000);self.conversations={};self.sent=[];self.shapes=set()
+    def attach(self,context):
+        self.pending.clear();self.conversations.clear();self.sent.clear()
+        context.on("requestfinished",self._finished)
+    def _finished(self,request):
+        if re.search(r"service\.svc|graphql|/gql",request.url,re.I): self.pending.append(request)
+    def process(self):
+        while self.pending:
+            request=self.pending.popleft()
+            try:
+                action=re.search(r"action=(\w+)",request.url)
+                action=action.group(1) if action else urlsplit(request.url).path.rsplit("/",1)[-1]
+                payload=(request.post_data or "")+unquote(request.headers.get("x-owa-urlpostdata",""))
+                sending=action=="SendItem" or "SendAndSaveCopy" in payload or "SendOnly" in payload
+                if not sending and not re.search(r"Conversation|GetItem|graphql|gql",action,re.I): continue
+                response=request.response()
+                data=json.loads(response.text()) if response else None
+                if sending:
+                    text=json.dumps(data)
+                    self.sent.append({"ok":response.ok and '"NoError"' in text and '"Error"' not in text,"to":recipients_in(payload)})
+                found=self._walk(data)
+                if (sending or not found) and (action,bool(found)) not in self.shapes:
+                    self.shapes.add((action,bool(found)))
+                    logger.info("Estructura | %s | %s",action,shape(data))
+            except Exception as exc:
+                report("Lectura de datos de Outlook",exc)
+    def _walk(self,node):
+        found=False;stack=[node]
+        while stack:
+            n=stack.pop()
+            if isinstance(n,list): stack.extend(n)
+            elif isinstance(n,dict):
+                nodes=n.get("ConversationNodes")
+                cid=n.get("ConversationId")
+                cid=cid.get("Id") if isinstance(cid,dict) else cid
+                if isinstance(nodes,list) and cid:
+                    items=[i for x in nodes if isinstance(x,dict) for i in (x.get("Items") or []) if isinstance(i,dict)]
+                    if items and all("ToRecipients" in i or "From" in i or "Sender" in i for i in items):
+                        self.conversations[same_id(cid)]=items;found=True;continue
+                stack.extend(n.values())
+        return found
+
+def shape(node,depth=0):
+    """Solo nombres de campos, nunca valores."""
+    if depth>7: return "…"
+    if isinstance(node,dict): return "{"+",".join(str(k)[:30]+(":"+shape(v,depth+1) if isinstance(v,(dict,list)) else "") for k,v in list(node.items())[:25] if not EMAIL.search(str(k)))+"}"
+    if isinstance(node,list): return "["+(shape(node[0],depth+1) if node else "")+"]"
+    return ""
+def recipients_in(payload):
+    try: data=json.loads(payload)
+    except ValueError: return set()
+    out=set();stack=[data]
+    while stack:
+        n=stack.pop()
+        if isinstance(n,list): stack.extend(n)
+        elif isinstance(n,dict):
+            for k,v in n.items():
+                if k in("ToRecipients","CcRecipients","BccRecipients"): out.update(a.lower() for a in EMAIL.findall(json.dumps(v)))
+                else: stack.append(v)
+    return out
+def address(value):
+    if isinstance(value,dict):
+        value=value.get("Mailbox",value)
+        mail=str(value.get("EmailAddress") or "").strip().lower()
+        return (mail if EMAIL.fullmatch(mail) else ""),str(value.get("Name") or "")
+    return "",""
+def full_name(texts,display,mail):
+    """Nombre completo con que empieza el mensaje; debe concordar con el destinatario."""
+    local=plain(mail.split("@")[0]);known=set(plain(display).split())
+    for text in texts:
+        m=re.match(r"\s*(?:.{0,25}?\d{1,2}[:/]\d{2}(?:/\d{2,4})?\s+(?:[ap]\.?\s?m\.?\s+)?)?([^\W\d_][^\d.,;:…@]{4,80}?)\s*(?:\.|…|,|\n)",text or "")
+        if not m: continue
+        name=" ".join(m.group(1).split());words=[w for w in plain(name).split() if len(w)>2]
+        if len(words)>=2 and any(w in known or (len(w)>3 and w in local) for w in words): return name
+    return ""
+def assess(items,subject,since,row_tail):
+    """Devuelve (cuenta remitente, [(correo, nombre, estado, id del mensaje)]) de una conversación."""
+    want=plain(subject);originals=[]
+    for i in items:
+        if plain(i.get("Subject"))==want and not i.get("IsDraft") and str(i.get("DateTimeSent") or i.get("DateTimeReceived") or "")[:10]>=since: originals.append(i)
+    if not originals: return "",[]
+    owners={address(i.get("From") or i.get("Sender"))[0] for i in originals}
+    if len(owners)!=1 or "" in owners: return "",[("","","Remitente no identificado","")]
+    own=owners.pop();out={}
+    targets={address(r)[0] for i in originals for r in i.get("ToRecipients") or []}
+    for item in originals:
+        to=[address(r) for r in item.get("ToRecipients") or []]
+        if len(to)!=1 or not to[0][0] or item.get("CcRecipients") or item.get("BccRecipients"):
+            for mail,display in to: out[mail or "?"+display]=(mail,display,"Destinatario ambiguo","")
+            continue
+        mail,display=to[0];state=APTO
+        body=item.get("UniqueBody") or item.get("NormalizedBody") or {}
+        body=re.sub(r"<[^>]+>"," ",str(body.get("Value") or "")) if isinstance(body,dict) else ""
+        name=full_name([item.get("Preview"),row_tail,body],display,mail)
+        for other in items:
+            if other in originals: continue
+            sender=address(other.get("From") or other.get("Sender"))[0]
+            if other.get("IsDraft"): state="Borrador pendiente"
+            elif re.match(r"(postmaster|mailer-daemon|microsoftexchange)",sender): state="No entregado"
+            elif sender==own:
+                if len(targets)==1 or mail in {address(r)[0] for r in other.get("ToRecipients") or []}: state="Respondimos"
+            elif sender==mail or len(targets)==1: state="Respondió"
+            elif sender not in targets: state="Revisar conversación"
+            if state!=APTO: break
+        ref=item.get("ItemId");ref=str(ref.get("Id") or "") if isinstance(ref,dict) else ""
+        if state==APTO and not ref: state="Mensaje sin identificador"
+        if mail==own: state="Es la propia cuenta"
+        elif state==APTO and not name: state="Revisar nombre"
+        out[mail]=(mail,name or display,state,ref)
+    return own,list(out.values())
+
+ROWS="""() => [...document.querySelectorAll('[role=option],[role=row],[role=listitem]')].filter(e=>e.offsetParent!==null)
+ .map((e,i)=>{const c=e.matches('[data-convid]')?e:e.querySelector('[data-convid]');return {conv:c?c.getAttribute('data-convid'):'',text:e.innerText||''}}).filter(r=>r.text)"""
+SCROLL="""() => {const s=new Map();for(const r of document.querySelectorAll('[role=option],[role=row],[role=listitem]')){if(r.offsetParent===null)continue;
+ for(let p=r.parentElement;p;p=p.parentElement){if(p.scrollHeight>p.clientHeight+20&&/auto|scroll/.test(getComputedStyle(p).overflowY)){s.set(p,(s.get(p)||0)+1);break}}}
+ if(!s.size)return true;const p=[...s].sort((a,b)=>b[1]-a[1])[0][0];const end=p.scrollTop+p.clientHeight>=p.scrollHeight-5;p.scrollTop+=Math.max(100,p.clientHeight*0.7);return end}"""
+
+class Rectificacion:
+    def __init__(self,root,parent,db,campaign,subject,start,live_page,search_box,net,status,phase,busy):
+        self.__dict__.update(root=root,db=db,campaign=campaign,subject=subject,start=start,live_page=live_page,search_box=search_box,net=net,status=status,phase=phase,busy=busy)
+        self.job=self.timer=None
+        db.execute("CREATE TABLE IF NOT EXISTS recipients(campaign TEXT,email TEXT COLLATE NOCASE,name TEXT,state TEXT,checked REAL,item TEXT,PRIMARY KEY(campaign,email))")
+        db.execute("CREATE TABLE IF NOT EXISTS reads(campaign TEXT PRIMARY KEY,own TEXT,seen INTEGER,unread INTEGER,complete INTEGER,tested INTEGER DEFAULT 0,finished REAL)")
+        db.commit()
+        bar=ttk.Frame(parent);bar.pack(fill="x",pady=6)
+        for label,cmd in (("1. Revisar la primera respuesta",self.test),("2. Responder a los demás…",self.send),("Excluir seleccionado",self.exclude)):
+            ttk.Button(bar,text=label,command=cmd).pack(side="left",padx=3)
+        self.tree=ttk.Treeview(parent,columns=("email","name","state"),show="headings",selectmode="extended")
+        for col,text,width in (("email","Correo",330),("name","Nombre",360),("state","Estado",260)):
+            self.tree.heading(col,text=text);self.tree.column(col,width=width)
+        self.tree.pack(fill="both",expand=True)
+    # --- ejecución por pasos: cada yield devuelve el control a la ventana
+    def run(self,job,title):
+        if self.job: return
+        self.job=job;self.busy(True);self.phase.set(title);self._step()
+    def _step(self):
+        self.timer=None
+        try: wait=next(self.job)
+        except StopIteration: self._end();return
+        except Exception as exc:
+            report("Rectificación",exc);self._end()
+            self.phase.set("Proceso interrumpido · consulte Centro de errores");return
+        self.timer=self.root.after(wait,self._step)
+    def _end(self): self.job=None;self.busy(False);self.refresh()
+    def stop(self):
+        if self.timer is not None: self.root.after_cancel(self.timer);self.timer=None
+        if self.job: job=self.job;self._end();job.close();self.refresh()
+    def page(self):
+        page=self.live_page()
+        if page is None: raise RuntimeError("Edge closed")
+        self.net.process();return page
+    # --- datos
+    def refresh(self):
+        self.tree.delete(*self.tree.get_children())
+        q="SELECT r.email,r.name,COALESCE(a.state,r.state) FROM recipients r LEFT JOIN apologies a ON a.email=r.email WHERE r.campaign=? ORDER BY r.rowid"
+        for n,row in enumerate(self.db.execute(q,(self.campaign.get(),))): self.tree.insert("","end",iid=str(n),values=row)
+    def queue(self):
+        return self.db.execute("SELECT email,name,item FROM recipients r WHERE campaign=? AND state=? AND checked>? AND NOT EXISTS(SELECT 1 FROM apologies a WHERE a.email=r.email) ORDER BY rowid",(self.campaign.get(),APTO,time.time()-VIGENCIA)).fetchall()
+    def info(self): return self.db.execute("SELECT own,seen,unread,complete,tested FROM reads WHERE campaign=?",(self.campaign.get(),)).fetchone()
+    def summary(self):
+        camp=self.campaign.get();one=lambda q,*a:self.db.execute(q,a).fetchone()[0]
+        total=one("SELECT count(*) FROM recipients WHERE campaign=?",camp);apt=one("SELECT count(*) FROM recipients WHERE campaign=? AND state=?",camp,APTO)
+        join="SELECT count(*) FROM recipients r JOIN apologies a ON a.email=r.email WHERE r.campaign=? AND a.state "
+        sent=one(join+"LIKE 'Enviado%'",camp);doubt=one(join+"NOT LIKE 'Enviado%'",camp)
+        return f"Destinatarios: {total}   |   Aptos: {apt}   |   Excluidos o por revisar: {total-apt}   |   Enviados: {sent}   |   Pendientes: {len(self.queue())}   |   Inciertos: {doubt}"
+    def exclude(self):
+        if self.job: return
+        for i in self.tree.selection(): self.db.execute("UPDATE recipients SET state='Excluido manualmente' WHERE campaign=? AND email=?",(self.campaign.get(),self.tree.set(i,"email")))
+        self.db.commit();self.refresh()
+    # --- lectura
+    def read(self): self.run(self._read(),"Leyendo destinatarios…")
+    def _conversations(self,subject,result):
+        """Abre cada conversación de la lista y entrega (texto de la fila, mensajes)."""
+        want=plain(subject);done=set();still=0
+        while True:
+            page=self.page();target=None
+            for row in page.evaluate(ROWS):
+                text=" ".join(row["text"].split());key=row["conv"] or text
+                if want in plain(text) and key not in done: target=(row["conv"],text,key);break
+            if target is None:
+                still=still+1 if page.evaluate(SCROLL) else 0
+                if still>=5: result["complete"]=1;return
+                yield 700;continue
+            still=0;conv,text,key=target;done.add(key);result["seen"]+=1
+            items=None
+            if conv:
+                items=self.net.conversations.get(same_id(conv))
+                if items is None:
+                    try: page.locator('[data-convid="'+conv.replace('\\','\\\\').replace('"','\\"')+'"]').first.click(timeout=2500,position={"x":90,"y":12})
+                    except Exception as exc: report("Abrir mensaje",exc)
+                    for _ in range(24):
+                        yield 250
+                        self.page();items=self.net.conversations.get(same_id(conv))
+                        if items is not None: break
+            if items is None:
+                result["unread"]+=1
+                if result["unread"]==result["seen"]>=4:
+                    logger.error("Lectura | sin datos de conversación | identificador en filas: %s",bool(conv))
+                    result["blocked"]=1;return
+            yield text,items
+    def _drive(self,subject,result,handle):
+        for value in self._conversations(subject,result):
+            if isinstance(value,tuple): handle(*value);yield 60
+            else: yield value
+    def _read(self):
+        camp=self.campaign.get();subject=self.subject.get().strip();since=self.start.get();owners=set()
+        result=dict(seen=0,unread=0,complete=0,blocked=0)
+        self.db.execute("INSERT INTO reads(campaign,complete) VALUES(?,0) ON CONFLICT(campaign) DO UPDATE SET complete=0",(camp,));self.db.commit()
+        def original(text,items):
+            if items is None: return
+            low=text.casefold();at=low.find(subject.casefold())
+            own,people=assess(items,subject,since,text[at+len(subject):] if at>=0 else "")
+            if own: owners.add(own)
+            for mail,name,state,ref in people:
+                if not mail: result["unread"]+=1;continue
+                old=self.db.execute("SELECT state,checked FROM recipients WHERE campaign=? AND email=?",(camp,mail)).fetchone()
+                # Una exclusión manual o una detectada en esta misma lectura prevalece sobre "Apto".
+                if old and (old[0]=="Excluido manualmente" or (state==APTO and old[0]!=APTO and old[1]>=began)): state=old[0]
+                self.db.execute("INSERT INTO recipients VALUES(?,?,?,?,?,?) ON CONFLICT(campaign,email) DO UPDATE SET name=excluded.name,state=excluded.state,checked=excluded.checked,item=excluded.item",(camp,mail,name,state,time.time(),ref))
+            self.db.commit()
+            self.phase.set(f"Leyendo destinatarios · {result['seen']} conversaciones")
+            if result["seen"]%10==1: self.refresh()
+        began=time.time()
+        yield from self._drive(subject,result,original)
+        if result["blocked"]:
+            self.phase.set("No se pudieron leer los destinatarios · envíe errores.log");self.status.set("La lista aparece, pero Outlook no entregó los datos esperados. No se envió nada.");return
+        # Disculpas ya enviadas por otra vía
+        self.phase.set("Buscando disculpas ya enviadas…")
+        box=self.search_box(self.page())
+        prior=dict(seen=0,unread=0,complete=0,blocked=0);found=set()
+        if box is None: prior["unread"]=1
+        else:
+            box.click(timeout=3000);box.fill('subject:"Rectificación del correo anterior"',timeout=3000);box.press("Enter",timeout=3000)
+            yield 5000
+            def previous(text,items):
+                for i in items or []:
+                    for r in i.get("ToRecipients") or []: found.add(address(r)[0])
+            yield from self._drive("Rectificación del correo anterior",prior,previous)
+        for mail in found: self.db.execute("UPDATE recipients SET state='Disculpa previa' WHERE campaign=? AND email=? AND state=?",(camp,mail,APTO))
+        ok=int(result["complete"] and prior["complete"] and not prior["unread"] and len(owners)==1)
+        self.db.execute("UPDATE reads SET own=?,seen=?,unread=?,complete=?,finished=? WHERE campaign=?",(next(iter(owners)) if len(owners)==1 else "",result["seen"],result["unread"],ok,time.time(),camp))
+        self.db.commit()
+        self.phase.set("Lectura terminada · revise la lista antes de enviar" if ok else "Lectura incompleta · envío bloqueado")
+        self.status.set(f"{result['seen']} conversaciones; {result['unread']} sin leer. Cuenta: {', '.join(owners) or 'no identificada'}.")
+    # --- envío
+    def ready(self):
+        info=self.info()
+        if self.job: return None
+        if not info or not info[3] or not info[0]:
+            messagebox.showwarning("Envío bloqueado","Primero pulse Iniciar proceso y espere a que la lectura termine completa.");return None
+        return info
+    def people(self):
+        people=self.queue()
+        if not people: messagebox.showinfo("Sin pendientes","No hay aptos pendientes. Si la lectura tiene más de 3 horas, pulse Iniciar proceso para verificar otra vez las respuestas.")
+        return people
+    def test(self):
+        if not self.ready(): return
+        people=self.people()
+        if people and messagebox.askyesno("Primera respuesta",f"Se redactará en Edge la respuesta para:\n\n{people[0][0]}\n\nNo se enviará hasta que usted la revise y lo confirme. ¿Continuar?"): self.run(self._send(people[:1],True),"Preparando la primera respuesta…")
+    def send(self):
+        info=self.ready()
+        if not info: return
+        if not info[4]: messagebox.showwarning("Falta la revisión","Use primero «Revisar la primera respuesta».");return
+        people=self.people()
+        if not people: return
+        n=simpledialog.askinteger("Cantidad",f"Hay {len(people)} aptos pendientes.\n¿A cuántos desea responder ahora?",initialvalue=min(5,len(people)),minvalue=1,maxvalue=len(people),parent=self.root)
+        if not n: return
+        extra=f"\nAtención: {info[2]} conversaciones no se pudieron leer y no están incluidas." if info[2] else ""
+        if messagebox.askyesno("Confirmar envío",f"Se enviarán {n} respuestas reales desde:\n{info[0]}\n\nPrimera: {people[0][0]}\nÚltima: {people[n-1][0]}\n{extra}\nNo se puede deshacer. ¿Enviar?",icon="warning"): self.run(self._send(people[:n]),"Enviando respuestas…")
+    def _send(self,people,review=False):
+        camp=self.campaign.get();failures=0;sent=0
+        for n,(mail,name,ref) in enumerate(people,1):
+            self.phase.set(f"Enviando {n} de {len(people)} · confirmados {sent}")
+            self.db.execute("INSERT INTO apologies(campaign,email,name,state) VALUES(?,?,?,?)",(camp,mail,name,"Envío incierto"));self.db.commit()
+            outcome="uncertain"
+            try: outcome=yield from self._deliver(mail,name,ref,review)
+            except GeneratorExit:
+                if not self.clicked: self._release(camp,mail)
+                raise
+            if outcome=="ok":
+                sent+=1;failures=0
+                if review: self.db.execute("UPDATE reads SET tested=1 WHERE campaign=?",(camp,))
+                self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit()
+            elif outcome=="uncertain":
+                self.phase.set(f"Detenido: envío incierto · confirmados {sent}");self.status.set("Compruebe ese destinatario en Elementos enviados. No se reintentará automáticamente.");return
+            elif outcome=="rejected":
+                self._release(camp,mail);self.phase.set("No se envió · descarte el borrador en Edge");self.status.set("La respuesta quedó abierta en Edge. Pulse Descartar allí para no dejar un borrador.");return
+            else:
+                self._release(camp,mail);failures+=1
+                if failures>=3 or review: self.phase.set(f"Detenido por errores · confirmados {sent} · consulte Centro de errores");return
+            self.refresh()
+            if n<len(people): yield PAUSA
+        self.phase.set(f"Envío terminado · {sent} de {len(people)} confirmados")
+    def _release(self,camp,mail):
+        self.db.execute("DELETE FROM apologies WHERE campaign=? AND email=? AND state='Envío incierto'",(camp,mail));self.db.commit()
+    def _deliver(self,mail,name,ref,review):
+        """Responde dentro del mensaje original. ok | rejected (el usuario no aprobó) | failed (no se pulsó Enviar) | uncertain (se pulsó y no hubo confirmación)."""
+        self.clicked=False;tab=None;keep=False
+        try:
+            main=self.page();host="https://"+urlsplit(main.url).netloc
+            tab=main.context.new_page()
+            tab.goto(host+"/mail/deeplink/read/"+quote(ref,safe=""),wait_until="commit",timeout=10000)
+            editor=button=None;opened=False
+            for _ in range(60):
+                yield 500
+                editor=tab.locator('[contenteditable="true"][aria-label*="Cuerpo" i],[contenteditable="true"][aria-label*="Message body" i]').filter(visible=True)
+                button=tab.get_by_role("button",name=re.compile(r"^(Enviar|Send)\b(?!.*(opciones|options|más tarde|later))",re.I)).filter(visible=True)
+                if editor.count() and button.count(): break
+                reply=tab.get_by_role("button",name=re.compile(r"^\s*(Responder|Reply)\s*$",re.I)).filter(visible=True)
+                if not opened and reply.count():
+                    # Un solo clic: repetirlo podría crear varios borradores.
+                    if plain(self.subject.get()) not in plain(tab.locator("body").inner_text(timeout=2000)): continue
+                    reply.first.click(timeout=3000);opened=True
+            else:
+                for label in tab.evaluate("() => [...document.querySelectorAll('[contenteditable=true],input,button,[role=button]')].filter(e=>e.offsetParent!==null).slice(0,60).map(e=>e.tagName+' ; '+(e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.title||''))"):
+                    if re.search(r"env|send|respon|reply|cuerpo|body|para|DIV ;",label,re.I): logger.info("Redacción | %s",EMAIL.sub("[correo]",label[:80]))
+                raise RuntimeError("Compose unavailable")
+            yield 800
+            editor=editor.first;editor.click(timeout=3000);tab.keyboard.press("Control+Home")
+            text=[p.format(name=name) for p in CUERPO]
+            for p in text:
+                for line in p.split("\n"): tab.keyboard.insert_text(line);tab.keyboard.press("Enter")
+                tab.keyboard.press("Enter")
+            yield 600
+            written=" ".join(editor.inner_text(timeout=2000).split())
+            if written.count(" ".join(" ".join(text).split()))!=1: raise RuntimeError("Body mismatch")
+            to=plain(tab.evaluate("""() => [...document.querySelectorAll('[contenteditable=true],input,[role=textbox],[role=combobox]')].filter(e=>e.offsetParent!==null&&/^(para|to)\\b/i.test(e.getAttribute('aria-label')||'')).map(e=>[e.innerText,e.value||'',...[...e.querySelectorAll('[aria-label],[title]')].map(x=>(x.getAttribute('aria-label')||'')+' '+(x.getAttribute('title')||''))].join(' ')).join(' ')"""))
+            own=(self.info() or ("",))[0]
+            others={a.rstrip(".") for a in EMAIL.findall(to)}-{mail}
+            if others or (own and own in to) or not (mail in to or set(w for w in plain(name).split() if len(w)>3)&set(re.findall(r"\w+",to))): raise RuntimeError("Recipient mismatch")
+            if review:
+                tab.bring_to_front();self.phase.set("Revise la respuesta en Edge")
+                if not messagebox.askyesno("Revisar en Edge",f"Mire la ventana de Edge:\n\n• Para: {mail}\n• Texto, nombre y una sola firma\n\n¿Está correcto? Si pulsa Sí, se envía de verdad.",icon="warning",parent=self.root): keep=True;return "rejected"
+            self.net.process();mark=len(self.net.sent)
+            self.clicked=True
+            button.first.click(timeout=4000)
+            for _ in range(90):
+                yield 500
+                self.page()
+                for proof in self.net.sent[mark:]:
+                    if proof["ok"] and (not proof["to"] or proof["to"]=={mail}): return "ok"
+                    logger.error("Envío | respuesta no válida | correcto: %s | destinatarios: %d",proof["ok"],len(proof["to"]));return "uncertain"
+            logger.error("Envío | sin confirmación de Outlook");return "uncertain"
+        except Exception as exc:
+            report("Envío",exc);return "uncertain" if self.clicked else "failed"
+        finally:
+            try:
+                if tab and not keep and not tab.is_closed(): tab.close()
+            except Exception as exc: report("Cerrar redacción",exc)

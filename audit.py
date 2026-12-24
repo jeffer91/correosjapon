@@ -59,7 +59,7 @@ def install_audit(root, frame, db, tree, campaign, refresh, capture, status):
         path=filedialog.asksaveasfilename(parent=root,defaultextension=".xlsx",filetypes=[("Excel","*.xlsx")])
         if not path:return
         wb=Workbook();ws=wb.active;ws.title="Revisión"
-        for sheet,headers,query in [(ws,["Búsqueda","Evidencia","Estado"],"SELECT campaign,evidence,status FROM revision"),(wb.create_sheet("Disculpas"),["Búsqueda","Correo","Nombre","Estado","Actualización"],"SELECT campaign,email,name,state,updated FROM apologies"),(wb.create_sheet("Auditoría"),["Evento","Detalle","Fecha UTC"],"SELECT event,detail,at FROM audit")]:
+        for sheet,headers,query in [(ws,["Búsqueda","Evidencia","Estado"],"SELECT campaign,evidence,status FROM revision"),(wb.create_sheet("Disculpas"),["Búsqueda","Correo","Nombre","Estado","Actualización"],"SELECT campaign,email,name,state,updated FROM apologies"),(wb.create_sheet("Destinatarios"),["Búsqueda","Correo","Nombre","Estado"],"SELECT campaign,email,name,state FROM recipients"),(wb.create_sheet("Auditoría"),["Evento","Detalle","Fecha UTC"],"SELECT event,detail,at FROM audit")]:
             sheet.append(headers)
             for row in db.execute(query):sheet.append([safe_cell(v) for v in row])
             sheet.freeze_panes="A2";sheet.auto_filter.ref=sheet.dimensions
