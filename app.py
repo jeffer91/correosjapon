@@ -1,0 +1,100 @@
+import os, re, sqlite3, tkinter as tk
+from tkinter import ttk, messagebox
+from pathlib import Path
+from datetime import date
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CorreosJapon"
+ROOT.mkdir(parents=True, exist_ok=True)
+db = sqlite3.connect(ROOT / "registro.sqlite")
+db.execute("CREATE TABLE IF NOT EXISTS revision (id INTEGER PRIMARY KEY, campaign TEXT, evidence TEXT, status TEXT, UNIQUE(campaign,evidence))")
+db.commit()
+pw = context = page = None
+root = tk.Tk()
+root.title("Correos Japón | Bloque 1")
+root.geometry("1050x650")
+subject = tk.StringVar(value="IMPORTANTE: requisitos pendientes de titulación - Universitario Japón")
+start = tk.StringVar(value="2026-12-14")
+status = tk.StringVar(value="Sin conexión")
+campaign = tk.StringVar()
+def connect():
+    global pw, context, page
+    try:
+        if context is None:
+            pw = sync_playwright().start()
+            context = pw.chromium.launch_persistent_context(str(ROOT / "edge"), channel="msedge", headless=False)
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto("https://outlook.cloud.microsoft/mail/")
+        status.set("Edge abierto. Inicie sesión y seleccione el buzón correcto.")
+    except Exception:
+        status.set("No se pudo abrir Edge. Revise instalación y políticas institucionales.")
+def search():
+    try:
+        date.fromisoformat(start.get())
+        if not subject.get().strip() or '"' in subject.get(): raise ValueError()
+        if page is None or not page.url.startswith(("https://outlook.cloud.microsoft/", "https://outlook.office.com/")):
+            raise RuntimeError()
+        query = 'subject:"' + subject.get().strip() + '" sent:>=' + date.fromisoformat(start.get()).strftime("%m/%d/%Y")
+        campaign.set(query)
+        root.clipboard_clear()
+        root.clipboard_append(query)
+        status.set("Consulta copiada. En Outlook seleccione Elementos enviados y pegue la búsqueda.")
+    except Exception:
+        status.set("Verifique conexión, asunto y fecha AAAA-MM-DD.")
+def capture():
+    if page is None or not campaign.get():
+        status.set("Prepare primero la búsqueda."); return
+    try:
+        if not page.url.startswith(("https://outlook.cloud.microsoft/", "https://outlook.office.com/")): raise RuntimeError()
+        rows = page.locator('[role="option"], [role="row"], [role="listitem"]').all()
+        count = 0
+        for row in rows:
+            if not row.is_visible(): continue
+            evidence = " ".join(row.inner_text(timeout=1000).split())
+            if subject.get().casefold() not in evidence.casefold(): continue
+            db.execute("INSERT OR IGNORE INTO revision(campaign,evidence,status) VALUES(?,?,?)",(campaign.get(),evidence,"Revisión pendiente"))
+            count += 1
+        db.commit()
+        refresh()
+        status.set(f"{count} filas visibles coincidentes. Desplace la lista y repita. Cobertura no verificada.")
+    except Exception:
+        status.set("No se pudo leer la lista. Revise Outlook; no se certifica cobertura.")
+def refresh():
+    tree.delete(*tree.get_children())
+    for i,e,s in db.execute("SELECT id,evidence,status FROM revision WHERE campaign=? ORDER BY id",(campaign.get(),)):
+        tree.insert("", "end", iid=str(i), values=(e,s))
+def classify(value):
+    selected = tree.selection()
+    if not selected: return
+    if value == "Candidato manual" and not messagebox.askyesno("Verificación", "¿Confirmó destinatario único, envío original, ausencia de respuestas recibidas y enviadas, y ausencia de disculpas o borradores en todas las carpetas pertinentes?"):
+        return
+    for i in selected:
+        db.execute("UPDATE revision SET status=? WHERE id=?",(value,int(i)))
+    db.commit(); refresh()
+def close():
+    try:
+        if context: context.close()
+        if pw: pw.stop()
+    finally:
+        db.close(); root.destroy()
+frame = ttk.Frame(root,padding=18); frame.pack(fill="both",expand=True)
+ttk.Label(frame,text="Correos Japón",font=("Segoe UI",22,"bold")).pack(anchor="w")
+ttk.Label(frame,text="Lectura y clasificación preliminar · Sin envíos").pack(anchor="w",pady=8)
+ttk.Label(frame,text="Asunto original").pack(anchor="w")
+ttk.Entry(frame,textvariable=subject).pack(fill="x")
+ttk.Label(frame,text="Desde (AAAA-MM-DD)").pack(anchor="w")
+ttk.Entry(frame,textvariable=start).pack(anchor="w")
+bar=ttk.Frame(frame); bar.pack(fill="x",pady=12)
+for label,cmd in [("Abrir Outlook",connect),("Preparar búsqueda",search),("Capturar resultados visibles",capture),("Actualizar tabla",refresh)]:
+    ttk.Button(bar,text=label,command=cmd).pack(side="left",padx=3)
+tree=ttk.Treeview(frame,columns=("evidence","status"),show="headings",selectmode="browse")
+tree.heading("evidence",text="Evidencia visible (no identifica de forma única)")
+tree.heading("status",text="Estado")
+tree.column("evidence",width=730); tree.column("status",width=230)
+tree.pack(fill="both",expand=True)
+actions=ttk.Frame(frame); actions.pack(fill="x",pady=8)
+for value in ["Respondió","Respondimos","Disculpa enviada","Borrador","Candidato manual","Revisión pendiente"]:
+    ttk.Button(actions,text=value,command=lambda v=value:classify(v)).pack(side="left",padx=2)
+ttk.Label(frame,textvariable=status,wraplength=980).pack(anchor="w")
+root.protocol("WM_DELETE_WINDOW",close)
+root.mainloop()
