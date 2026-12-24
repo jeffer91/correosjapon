@@ -8,6 +8,7 @@ def install(root, frame, db, tree, campaign, get_page, status, refresh):
         campaign TEXT NOT NULL, email TEXT NOT NULL COLLATE NOCASE,
         name TEXT NOT NULL, state TEXT NOT NULL, updated TEXT DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(campaign,email))""")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS unique_apology_email ON apologies(email COLLATE NOCASE)")
     db.commit()
     def prepare():
         selection=tree.selection()
@@ -31,8 +32,15 @@ def install(root, frame, db, tree, campaign, get_page, status, refresh):
         page=get_page()
         if page is None or not page.url.startswith(("https://outlook.cloud.microsoft/","https://outlook.office.com/")):
             messagebox.showerror("Outlook","Abra la sesión institucional primero."); return
-        db.execute("INSERT INTO apologies(campaign,email,name,state) VALUES(?,?,?,?)",(campaign.get(),email,name,"Preparación iniciada"))
-        db.commit()
+        try:
+            db.execute("INSERT INTO apologies(campaign,email,name,state) VALUES(?,?,?,?)",(campaign.get(),email,name,"Preparación iniciada"))
+            db.execute("UPDATE revision SET status=? WHERE id=?",("Disculpa en preparación",int(selection[0])))
+            db.commit()
+        except Exception:
+            db.rollback()
+            messagebox.showwarning("Bloqueado","No se pudo reservar el destinatario; revise el historial.")
+            return
+        refresh()
         try:
             page.context.new_page().goto("https://outlook.office.com/mail/deeplink/compose?"+urlencode({"to":email,"subject":"Rectificación del correo anterior – Universitario Japón","body":body}))
             status.set("Redacción solicitada. Compruebe cuenta, destinatario y texto en Outlook. Envíe manualmente.")
