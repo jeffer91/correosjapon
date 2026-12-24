@@ -137,6 +137,13 @@ def assess(items,subject,since,row_tail):
         out[mail]=(mail,name or display,state,ref)
     return own,list(out.values())
 
+EDITOR='[contenteditable="true"][aria-label*="Cuerpo" i],[contenteditable="true"][aria-label*="Message body" i],[contenteditable="true"][id^="editorParent"],[id^="editorParent"] [contenteditable="true"]'
+# "to": contenido del campo Para. "area": resto de la zona de redacción si ese campo no se reconoce.
+RECIPIENT="""(sel) => {const read=e=>[e.innerText||'',e.value||'',...[...e.querySelectorAll('[aria-label],[title]')].map(x=>(x.getAttribute('aria-label')||'')+' '+(x.getAttribute('title')||''))].join(' ');
+ const vis=e=>e.offsetParent!==null;const ed=[...document.querySelectorAll(sel)].find(vis);
+ const to=[...document.querySelectorAll('[contenteditable=true],input,[role=textbox],[role=combobox]')].filter(e=>vis(e)&&/^(para|to)\\b/i.test(e.getAttribute('aria-label')||'')).map(read).join(' ').trim();
+ let area='';for(let p=ed&&ed.parentElement;p;p=p.parentElement){if([...p.querySelectorAll('button,[role=button],[role=menuitem]')].some(b=>vis(b)&&/^\\s*(enviar|send)\\b/i.test(b.getAttribute('aria-label')||b.innerText||''))){area=read(p).split(ed.innerText).join(' ');break}}
+ return {to,area}}"""
 ROWS="""() => [...document.querySelectorAll('[role=option],[role=row],[role=listitem]')].filter(e=>e.offsetParent!==null)
  .map((e,i)=>{const c=e.matches('[data-convid]')?e:e.querySelector('[data-convid]');return {conv:c?c.getAttribute('data-convid'):'',text:e.innerText||''}}).filter(r=>r.text)"""
 SCROLL="""() => {const s=new Map();for(const r of document.querySelectorAll('[role=option],[role=row],[role=listitem]')){if(r.offsetParent===null)continue;
@@ -337,58 +344,84 @@ class Rectificacion:
                 sent+=1;failures=0
                 self.db.execute("UPDATE apologies SET state='Enviado confirmado por Outlook',updated=CURRENT_TIMESTAMP WHERE campaign=? AND email=?",(camp,mail));self.db.commit()
             elif outcome=="uncertain":
-                self.phase.set(f"Detenido: envío incierto · confirmados {sent}");self.status.set("Compruebe ese destinatario en Elementos enviados. No se reintentará automáticamente.");return
+                self.phase.set(f"Detenido: envío incierto · confirmados {sent} · no se pudo {self.stage}");self.status.set("Compruebe ese destinatario en Elementos enviados. No se reintentará automáticamente.");return
             elif outcome=="rejected":
                 self._release(camp,mail);self.phase.set("No se envió · descarte el borrador en Edge");self.status.set("La respuesta quedó abierta en Edge. Pulse Descartar allí para no dejar un borrador.");return
             else:
                 self._release(camp,mail);failures+=1
-                if failures>=3 or review: self.phase.set(f"Detenido por errores · confirmados {sent} · consulte Centro de errores");return
+                if failures>=3 or review or not sent: self.phase.set(f"Detenido · confirmados {sent} · no se pudo {self.stage}");self.status.set("No se envió esa respuesta. Envíe una captura de esta ventana y errores.log.");return
             self.refresh()
             if n<len(people): yield PAUSA
         self.phase.set(f"Envío terminado · {sent} de {len(people)} confirmados")
     def _release(self,camp,mail):
         self.db.execute("DELETE FROM apologies WHERE campaign=? AND email=? AND state='Envío incierto'",(camp,mail));self.db.commit()
+    def _control(self,tab,pattern):
+        """Primer control visible cuyo nombre coincide, sea botón o elemento de menú."""
+        pattern=re.compile(pattern,re.I)
+        for role in ("button","menuitem"):
+            found=tab.get_by_role(role,name=pattern).filter(visible=True)
+            if found.count(): return found.first
+    def _explain(self,tab):
+        """Registra dónde falló y los nombres de los controles, sin datos personales."""
+        logger.error("Envío | paso: %s",self.stage)
+        try:
+            logger.info("Envío | página: %s",re.sub(r"[^/]{25,}","[id]",urlsplit(tab.url).netloc+urlsplit(tab.url).path))
+            for label in tab.evaluate("() => [...document.querySelectorAll('[contenteditable=true],[role=textbox],button,[role=button],[role=menuitem]')].filter(e=>e.offsetParent!==null).slice(0,150).map(e=>e.tagName+' '+(e.getAttribute('role')||'')+' ; '+(e.getAttribute('aria-label')||e.title||(e.isContentEditable?'(editable)':e.innerText)||''))"):
+                if re.search(r"env|send|respon|reply|cuerpo|body|; para\b|; to\b|descart|discard|editable",label,re.I): logger.info("Control | %s",EMAIL.sub("[correo]",label[:60]))
+        except Exception as exc: report("Inspección de controles",exc)
     def _deliver(self,mail,name,ref,review):
         """Responde dentro del mensaje original. ok | rejected (el usuario no aprobó) | failed (no se pulsó Enviar) | uncertain (se pulsó y no hubo confirmación)."""
-        self.clicked=False;tab=None;keep=False
+        self.clicked=False;tab=None;keep=False;opened=False;self.stage="abrir el mensaje"
         try:
-            main=self.page();host="https://"+urlsplit(main.url).netloc
+            main=self.page();host="https://"+urlsplit(main.url).netloc;code=quote(ref,safe="")
             tab=main.context.new_page()
-            tab.goto(host+"/mail/deeplink/read/"+quote(ref,safe=""),wait_until="commit",timeout=10000)
-            editor=button=None;opened=False
-            for _ in range(60):
+            links=[host+"/mail/deeplink/read/"+code,"https://outlook.office365.com/owa/?ItemID="+code+"&exvsurl=1&viewmodel=ReadMessageItem"]
+            reply=None
+            for link in links:
+                try: tab.goto(link,wait_until="commit",timeout=15000)
+                except Exception as exc: report("Abrir mensaje para responder",exc);continue
+                for _ in range(40):
+                    yield 500
+                    if plain(self.subject.get()) not in plain(tab.locator("body").inner_text(timeout=3000)): continue
+                    self.stage="encontrar el botón Responder"
+                    found=self._control(tab,r"^\s*(Responder|Reply)\s*$")
+                    if found is not None: reply=found;break
+                if reply is not None: break
+            if reply is None: raise RuntimeError("Reply unavailable")
+            yield 700
+            self.stage="abrir la respuesta"
+            # Un solo clic: repetirlo podría crear varios borradores.
+            reply.click(timeout=4000);opened=True
+            for _ in range(50):
                 yield 500
-                editor=tab.locator('[contenteditable="true"][aria-label*="Cuerpo" i],[contenteditable="true"][aria-label*="Message body" i]').filter(visible=True)
-                button=tab.get_by_role("button",name=re.compile(r"^(Enviar|Send)\b(?!.*(opciones|options|más tarde|later))",re.I)).filter(visible=True)
-                if editor.count() and button.count(): break
-                reply=tab.get_by_role("button",name=re.compile(r"^\s*(Responder|Reply)\s*$",re.I)).filter(visible=True)
-                if not opened and reply.count():
-                    # Un solo clic: repetirlo podría crear varios borradores.
-                    if plain(self.subject.get()) not in plain(tab.locator("body").inner_text(timeout=2000)): continue
-                    reply.first.click(timeout=3000);opened=True
-            else:
-                for label in tab.evaluate("() => [...document.querySelectorAll('[contenteditable=true],input,button,[role=button]')].filter(e=>e.offsetParent!==null).slice(0,60).map(e=>e.tagName+' ; '+(e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.title||''))"):
-                    if re.search(r"env|send|respon|reply|cuerpo|body|para|DIV ;",label,re.I): logger.info("Redacción | %s",EMAIL.sub("[correo]",label[:80]))
-                raise RuntimeError("Compose unavailable")
+                editor=tab.locator(EDITOR).filter(visible=True)
+                button=self._control(tab,r"^\s*(Enviar|Send)\b(?!.*(opciones|options|más tarde|later|coment|feedback))")
+                if editor.count() and button is not None: break
+            else: raise RuntimeError("Compose unavailable")
             yield 800
-            editor=editor.first;editor.click(timeout=3000);tab.keyboard.press("Control+Home")
+            self.stage="escribir el texto"
+            editor=editor.first;editor.click(timeout=3000,position={"x":15,"y":10});tab.keyboard.press("Control+Home")
             text=[p.format(name=name) for p in CUERPO]
             for p in text:
                 for line in p.split("\n"): tab.keyboard.insert_text(line);tab.keyboard.press("Enter")
                 tab.keyboard.press("Enter")
-            yield 600
-            written=" ".join(editor.inner_text(timeout=2000).split())
-            if written.count(" ".join(" ".join(text).split()))!=1: raise RuntimeError("Body mismatch")
-            to=plain(tab.evaluate("""() => [...document.querySelectorAll('[contenteditable=true],input,[role=textbox],[role=combobox]')].filter(e=>e.offsetParent!==null&&/^(para|to)\\b/i.test(e.getAttribute('aria-label')||'')).map(e=>[e.innerText,e.value||'',...[...e.querySelectorAll('[aria-label],[title]')].map(x=>(x.getAttribute('aria-label')||'')+' '+(x.getAttribute('title')||''))].join(' ')).join(' ')"""))
+            yield 800
+            self.stage="comprobar el texto"
+            squash=lambda t:re.sub(r"[\s\u200b-\u200d\ufeff]+","",t)
+            if squash(editor.inner_text(timeout=2000)).count(squash("".join(text)))!=1: raise RuntimeError("Body mismatch")
+            self.stage="comprobar el destinatario"
+            seen=tab.evaluate(RECIPIENT,EDITOR);to=plain(seen["to"] or seen["area"])
             own=(self.info() or ("",))[0]
-            others={a.rstrip(".") for a in EMAIL.findall(to)}-{mail}
-            if others or (own and own in to) or not (mail in to or set(w for w in plain(name).split() if len(w)>3)&set(re.findall(r"\w+",to))): raise RuntimeError("Recipient mismatch")
+            if seen["to"] and ({a.rstrip(".") for a in EMAIL.findall(to)}-{mail} or (own and own in to)): raise RuntimeError("Recipient mismatch")
+            if not (mail in to or set(w for w in plain(name).split() if len(w)>3)&set(re.findall(r"\w+",to))): raise RuntimeError("Recipient not shown")
+            button=self._control(tab,r"^\s*(Enviar|Send)\b(?!.*(opciones|options|más tarde|later|coment|feedback))")
+            if button is None: raise RuntimeError("Send unavailable")
             if review:
                 tab.bring_to_front();self.phase.set("Revise la respuesta en Edge")
                 if not messagebox.askyesno("Revisar en Edge",f"Mire la ventana de Edge:\n\n• Para: {mail}\n• Texto, nombre y una sola firma\n\n¿Está correcto? Si pulsa Sí, se envía de verdad.",icon="warning",parent=self.root): keep=True;return "rejected"
             self.net.process();mark=len(self.net.sent)
-            self.clicked=True
-            button.first.click(timeout=4000)
+            self.stage="confirmar el envío";self.clicked=True
+            button.click(timeout=4000)
             for _ in range(90):
                 yield 500
                 self.page()
@@ -397,7 +430,17 @@ class Rectificacion:
                     logger.error("Envío | respuesta no válida | correcto: %s | destinatarios: %d",proof["ok"],len(proof["to"]));return "uncertain"
             logger.error("Envío | sin confirmación de Outlook");return "uncertain"
         except Exception as exc:
-            report("Envío",exc);return "uncertain" if self.clicked else "failed"
+            report("Envío",exc);self._explain(tab)
+            if self.clicked: return "uncertain"
+            if opened:
+                try:
+                    discard=self._control(tab,r"^\s*(Descartar|Discard)\b")
+                    if discard is not None:
+                        discard.click(timeout=2000);tab.wait_for_timeout(500)
+                        sure=tab.locator('[role=dialog] button,[role=alertdialog] button').filter(visible=True,has_text=re.compile(r"^\s*(Aceptar|OK|Descartar|Discard|Sí|Yes)\s*$",re.I))
+                        if sure.count(): sure.first.click(timeout=2000);tab.wait_for_timeout(500)
+                except Exception as exc2: report("Descartar borrador",exc2)
+            return "failed"
         finally:
             try:
                 if tab and not keep and not tab.is_closed(): tab.close()
