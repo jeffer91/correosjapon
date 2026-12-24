@@ -11,7 +11,7 @@ db.execute("CREATE TABLE IF NOT EXISTS revision (id INTEGER PRIMARY KEY, campaig
 db.commit()
 pw = context = page = None
 root = tk.Tk()
-root.title("Correos Japón | Bloques 1 y 2")
+root.title("Correos Japón | Bloques 1–3")
 root.geometry("1050x650")
 subject = tk.StringVar(value="IMPORTANTE: requisitos pendientes de titulación - Universitario Japón")
 start = tk.StringVar(value="2026-12-14")
@@ -99,4 +99,6 @@ ttk.Label(frame,textvariable=status,wraplength=980).pack(anchor="w")
 root.protocol("WM_DELETE_WINDOW",close)
 from apologies import install
 install(root, frame, db, tree, campaign, lambda: page, status, refresh)
+from audit import install_audit
+install_audit(root, frame, db, tree, campaign, refresh, capture, status)
 root.mainloop()
