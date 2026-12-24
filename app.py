@@ -13,7 +13,7 @@ db.execute("CREATE TABLE IF NOT EXISTS revision (id INTEGER PRIMARY KEY, campaig
 db.commit()
 pw = context = page = None
 root = tk.Tk()
-root.title("Correos Japón | Bloques 1–3")
+root.title("Correos Japón")
 root.geometry("1050x650")
 subject = tk.StringVar(value="IMPORTANTE: requisitos pendientes de titulación - Universitario Japón")
 start = tk.StringVar(value="2026-12-14")
@@ -83,6 +83,24 @@ def classify(value):
     for i in selected:
         db.execute("UPDATE revision SET status=? WHERE id=?",(value,int(i)))
     db.commit(); refresh()
+def initiate():
+    connect()
+    if page is None or page.is_closed(): return
+    search()
+    if not campaign.get(): return
+    try:
+        box=page.get_by_role("searchbox").filter(visible=True)
+        if box.count()!=1:
+            box=page.locator('input[placeholder*="Search" i], input[placeholder*="Buscar" i]').filter(visible=True)
+        if box.count()!=1:
+            raise RuntimeError("Search control unavailable")
+        box.fill(campaign.get(),timeout=3000)
+        box.press("Enter",timeout=3000)
+        status.set("Búsqueda iniciada. Verifique el alcance de enviados en Outlook.")
+        root.after(3500,capture)
+    except Exception as exc:
+        report("Búsqueda automática",exc)
+        status.set("Consulta copiada. Inicie sesión, seleccione Enviados y pegue la consulta; luego pulse Capturar.")
 def close():
     try:
         if context: context.close()
@@ -91,27 +109,32 @@ def close():
         db.close(); root.destroy()
 frame = ttk.Frame(root,padding=18); frame.pack(fill="both",expand=True)
 ttk.Label(frame,text="Correos Japón",font=("Segoe UI",22,"bold")).pack(anchor="w")
-ttk.Label(frame,text="Lectura, revisión y preparación de disculpas").pack(anchor="w",pady=8)
+ttk.Label(frame,text="Rectificación de comunicaciones institucionales").pack(anchor="w",pady=8)
 ttk.Label(frame,text="Asunto original").pack(anchor="w")
 ttk.Entry(frame,textvariable=subject).pack(fill="x")
 ttk.Label(frame,text="Desde (AAAA-MM-DD)").pack(anchor="w")
 ttk.Entry(frame,textvariable=start).pack(anchor="w")
 bar=ttk.Frame(frame); bar.pack(fill="x",pady=12)
-for label,cmd in [("Abrir Outlook",connect),("Preparar búsqueda",search),("Capturar resultados visibles",capture),("Actualizar tabla",refresh)]:
-    ttk.Button(bar,text=label,command=cmd).pack(side="left",padx=3)
+ttk.Button(bar,text="Iniciar proceso",command=initiate).pack(side="left",ipadx=20,ipady=8)
+ttk.Button(bar,text="Capturar",command=capture).pack(side="left",padx=8)
 tree=ttk.Treeview(frame,columns=("evidence","status"),show="headings",selectmode="browse")
 tree.heading("evidence",text="Evidencia visible (no identifica de forma única)")
 tree.heading("status",text="Estado")
 tree.column("evidence",width=730); tree.column("status",width=230)
 tree.pack(fill="both",expand=True)
-actions=ttk.Frame(frame); actions.pack(fill="x",pady=8)
+advanced=ttk.Frame(frame)
+actions=ttk.Frame(advanced); actions.pack(fill="x",pady=8)
 for value in ["Respondió","Respondimos","Disculpa enviada","Borrador","Candidato manual","Revisión pendiente"]:
     ttk.Button(actions,text=value,command=lambda v=value:classify(v)).pack(side="left",padx=2)
 ttk.Label(frame,textvariable=status,wraplength=980).pack(anchor="w")
 root.protocol("WM_DELETE_WINDOW",close)
 from apologies import install
-install(root, frame, db, tree, campaign, lambda: page, status, refresh)
+install(root, advanced, db, tree, campaign, lambda: page, status, refresh)
 from audit import install_audit
-install_audit(root, frame, db, tree, campaign, refresh, capture, status)
-install_diagnostics(root, frame, db, lambda: page, status)
+install_audit(root, advanced, db, tree, campaign, refresh, capture, status)
+install_diagnostics(root, advanced, db, lambda: page, status)
+def toggle():
+    if advanced.winfo_manager(): advanced.pack_forget()
+    else: advanced.pack(fill="x")
+ttk.Button(frame,text="Herramientas y revisión",command=toggle).pack(anchor="w",pady=8)
 root.mainloop()
